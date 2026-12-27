@@ -1,0 +1,23 @@
+# Runtime state & local user artifacts
+scripts/cc-auto-switch-config.json
+scripts/*.log
+scripts/*.latch.json
+scripts/*.guard
+scripts/*.status.json
+scripts/*.stop
+scripts/.cc-turn-receipts/
+
+# Backups & shortcuts
+backups/
+*.lnk
+*.tmp
+*.bak
+
+# OS / Editor / Temp
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+__pycache__/
+*.pyc

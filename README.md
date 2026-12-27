@@ -1,0 +1,211 @@
+# CC Switch × Codex Desktop 自动切号与无锁续接（方案 C）
+
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](#环境要求)
+[![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell)](#环境要求)
+[![Encoding](https://img.shields.io/badge/Scripts-Pure%207--bit%20ASCII-059669)](#安全红线与设计边界)
+[![Tests](https://img.shields.io/badge/Offline%20Tests-442%2F442%20Passed-10B981)](#自检与离线测试)
+[![License](https://img.shields.io/badge/License-MIT-64748B)](LICENSE)
+
+一套运行于 **Windows PowerShell 5.1** 的零人工干预自动化工具集，用于监控 **Codex Desktop** 当前账号的 **5 小时额度**，在额度触及自定义阈值或收到官方上限错误时自动完成：
+
+1. **实时刷新与候选优选**：只刷新 CC Switch 授权中心 `ChatGPT` 分组，优先挑选 **5 小时重置时间更近**、额度充足的账号（周额度永不触发切换）。
+2. **双快照精确绑卡与单次切卡**：按完整规范化账号唯一匹配 Codex 卡片（保留全角/半角原字面，绝不凭短后缀猜测），全身份绑定后仅执行一次 `Invoke` 并切后复验。
+3. **定向安全重启桌面端**：严格隔离并保护 VS Code、Skydive、沙箱服务及浏览器进程树，绝不按进程名盲杀。
+4. **桌面端原生无锁续接**：通过深链直达原会话，以 UIA 原生向 `ProseMirror` 输入框发送 `继续完成任务`，**彻底消除 CLI 并发导致的「已在另一个应用中打开」锁条**，并以 rollout 新 `TurnId` 作为成功闭环证据。
+
+---
+
+## 为什么选择方案 C？
+
+| 方案 | 触发方式 | 资源占用 | 特点 |
+| --- | --- | --- | --- |
+| 方案 A | Windows 计划任务定时兜底 | 仅触发时运行 | 稳定可靠，防止事件遗漏或休眠唤醒后错过检测 |
+| 方案 B | 内核级 `FileSystemWatcher` 实时监听 | 空载约 `0%` CPU | 额度跌破阈值或出现 `usage_limit_exceeded` 时秒级响应 |
+| **方案 C（本仓库）** | **B（实时）+ A（定时兜底）+ 统一 GUI 控制中心** | **极低（日志 ≤ 1 MiB 轮转）** | 共享同一份热重载配置、跨进程互斥锁与冷却保护；阈值、周期、模式全部可自定义 |
+
+---
+
+## 全链路架构与运行流程图
+
+![CC Switch 方案 C 全链路架构与运行流程图](docs/architecture-flowchart.png)
+
+> 无损矢量源文件：[docs/architecture-flowchart.svg](docs/architecture-flowchart.svg)（可直接在浏览器或矢量编辑器中缩放审阅）。
+> 更深入的状态机、偏移校验、进程隔离与并发锁设计说明见 [docs/SECURITY-AND-DESIGN.md](docs/SECURITY-AND-DESIGN.md)。
+
+---
+
+## 仓库目录结构
+
+```text
+cc-switch-codex-autoswitch/
+├── README.md                                  # 项目说明与部署教程（本文件）
+├── LICENSE                                    # MIT 开源协议
+├── .gitignore                                 # 忽略运行时配置、日志、锁存与回执文件
+├── setup.ps1                                  # 一键初始化默认配置与可选桌面快捷方式
+├── run-tests.ps1                              # 纯 ASCII + AST 检查 + 全部离线回归入口
+├── docs/
+│   ├── architecture-flowchart.svg             # 全链路架构与运行流程图（矢量源图）
+│   ├── architecture-flowchart.png             # 全链路架构与运行流程图（2x 高清图）
+│   └── SECURITY-AND-DESIGN.md                 # 安全设计、状态机与测试矩阵详述
+├── scripts/
+│   ├── cc-codex-config.ps1                    # 共享配置严格校验、原子写、互斥锁与 1 MiB 轮转日志
+│   ├── cc-codex-realtime-watcher.ps1          # 方案 B：FileSystemWatcher 实时监听与热重载
+│   ├── cc-codex-scheduled-runner.ps1          # 方案 A：定时兜底入口，共享配置与白名单日志摘要
+│   ├── cc-codex-control-center.ps1            # WinForms 统一可视化控制中心 GUI
+│   ├── cc-codex-auto-switch-and-restart.ps1   # 主控编排：额度核验 → 候选/映射 → 切卡 → 定向重启 → 续接
+│   ├── cc-codex-task-continuation.ps1         # 阶段 3：64 MiB 尾扫、防重回执与三种续接模式
+│   ├── cc-codex-candidate-card-map.readonly.ps1  # 双快照完整账号唯一绑定卡映射（只读）
+│   ├── cc-candidate-refresh-windowfix.readonly.ps1 # 授权中心 ChatGPT 分组候选刷新与排序（只读）
+│   └── cc-codex-card-switch-windowfix.probe.ps1    # 身份绑定单次 Invoke 切卡探针
+└── tests/
+    ├── cc-codex-scheme-c.offline.tests.ps1              # 76 项断言（含真实临时目录 FSW 与并发日志轮转）
+    ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 118 项断言
+    ├── cc-codex-task-continuation.offline.tests.ps1     # 116 项断言
+    ├── cc-codex-candidate-card-map.readonly.offline.tests.ps1 # 67 项断言
+    └── cc-codex-card-switch-windowfix.probe.offline.tests.ps1 # 65 项断言
+```
+
+---
+
+## 环境要求
+
+- **操作系统**：Windows 10 / Windows 11（桌面交互会话 Session 1）
+- **脚本引擎**：Windows PowerShell 5.1（系统内置 `powershell.exe`，无需安装第三方模块）
+- **依赖应用**：
+  - **CC Switch**：已在「Codex」页签为每个待切换账号创建独立绑定卡片（不支持在单张卡片内改写登录下拉框）
+  - **OpenAI Codex Desktop**（AppX / Electron 桌面版）
+- **权限说明**：全程**普通用户权限**即可运行与创建计划任务，不需要常驻管理员权限。
+
+---
+
+## 快速部署教程
+
+### 1. 克隆仓库
+
+```powershell
+git clone https://github.com/<你的用户名>/<你的仓库名>.git
+cd <你的仓库名>
+```
+
+### 2. 运行离线自检（强烈推荐）
+
+不接触真实 CC Switch 窗口、真实账号、计划任务或凭据：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
+```
+
+预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**442 项断言**）。
+
+### 3. 初始化配置并创建桌面快捷方式
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -CreateDesktopShortcut
+```
+
+该脚本会：
+- 校验 `scripts\` 下 9 个核心脚本完整性
+- 在 `scripts\cc-auto-switch-config.json` 生成默认配置（若已存在则保留原值并做严格校验）
+- 在桌面创建 **「CC Switch 自动切号控制中心」** 快捷方式（隐藏控制台窗口启动）
+
+> 如需跳过桌面快捷方式，去掉 `-CreateDesktopShortcut` 即可；如需重置配置为默认值，加上 `-ForceConfigReset`。
+
+### 4. 在控制中心启用方案 C
+
+双击桌面快捷方式打开控制中心界面：
+
+1. **第 1 组 · 切换阈值与接续模式**：按需修改 5 小时阈值（`1–99%`）、比较条件（`<=` 或 `<`）、续接模式（默认推荐「桌面端原生接续」）、冷却秒数（`30–3600`），点击 **「保存配置」**（保存后实时监听器与定时任务立即热重载）。
+2. **第 2 组 · 实时秒级监听（方案 B）**：点击 **「启动实时监听」**，关闭控制中心窗口不会停止后台监听器。
+3. **第 3 组 · 定时兜底调度（方案 A）**：设定首次检查时间（须晚于当前至少 10 秒）与重复间隔（`1–10080` 分钟，或点击 `15m / 30m / 1h / 2h / 3h` 快捷按钮），点击 **「启用 / 更新定时」**。
+4. **第 4 组 · 安全锁存与最近日志**：查看 `Latch` 是否为 `CLEAR (normal)` 及最近 20 行脱敏日志。
+
+### 5. 首次安全干跑（Dry-Run）核验
+
+在正式自动切号前，可执行一次不切换、不重启的实时只读核验：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-switch-and-restart.ps1 -ForceCheck
+```
+
+---
+
+## 配置项参考（`scripts\cc-auto-switch-config.json`）
+
+该文件由 `.gitignore` 忽略，保存你的本机偏好（所有字段均受严格类型与边界校验，无静默钳位）：
+
+| 字段 | 默认值 | 允许范围 / 枚举 | 说明 |
+| --- | --- | --- | --- |
+| `SchemaVersion` | `1` | `1` | 配置模式版本 |
+| `QuotaThresholdPercent` | `10` | `1` – `99` | 5 小时剩余额度触发阈值（%） |
+| `QuotaThresholdOperator` | `LessThanOrEqual` | `LessThanOrEqual` / `LessThan` | 触发条件：`<=`（含阈值）或 `<`（严格小于） |
+| `TriggerOnUsageLimitError` | `true` | `true` / `false` | 遇到 `usage_limit_exceeded` 时是否触发实时复核切号 |
+| `ContinuationMode` | `DesktopUiResume` | `DesktopUiResume` / `ExecResume` / `DetectOnly` | 重启后的任务续接方式 |
+| `IncludeAbortedTasks` | `false` | `true` / `false` | 是否同时接续可恢复的异常中断任务（主动取消始终排除） |
+| `RestoreWindowIfMinimized` | `true` | `true` / `false` | CC Switch 窗口普通最小化时是否自动恢复 |
+| `TaskLookbackMinutes` | `60` | `5` – `1440` | 扫描近期未完成会话的时间窗口（分钟） |
+| `WatcherEnabled` | `true` | `true` / `false` | 实时监听配置开关 |
+| `WatcherCooldownSeconds` | `180` | `30` – `3600` | B / A 共享的切号后冷却时间（秒） |
+| `ScheduleIntervalMinutes` | `30` | `1` – `10080` | 定时兜底检查间隔（分钟，1 分钟至 7 天） |
+| `MaxLogBytes` | `1048576` | `65536` – `1048576` | 日志轮转上限（字节，默认且最大 1 MiB） |
+
+---
+
+## 三种续接模式对比
+
+| 模式 | 工作原理 | 桌面端锁定 | 推荐场景 |
+| --- | --- | --- | --- |
+| `DesktopUiResume`（默认） | 深链直达原会话 → `WM_GETOBJECT` 唤醒 DOM UIA → 校对工具栏标题与草稿保护 → 原生发送 `继续完成任务` → 轮询 rollout 验证新 `TurnId` | **无锁**（输入框完全正常） | 日常使用首选 |
+| `ExecResume`（备用） | 以只读沙箱 `-s read-only` 调用后台 CLI 续接，同步等待进程退出及新轮次完成后再拉起桌面端 | 执行期间会话临时锁定 | 桌面 UI 结构变更时的兜底 |
+| `DetectOnly` | 完成切号、定向重启与会话定位，仅报告检测到的未完成任务，不自动发送消息 | 无锁 | 希望人工审阅后再继续的场景 |
+
+---
+
+## 命令行常用操作
+
+```powershell
+# 1. 安全 Dry-Run（即使额度足够也执行候选扫描与卡片映射，但不切卡、不重启）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-switch-and-restart.ps1 -ForceCheck
+
+# 2. 手动执行一次完整调度入口（读取 cc-auto-switch-config.json）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-scheduled-runner.ps1
+
+# 3. 人工核实账户/桌面状态后，清除安全锁存（通常直接在控制中心点「解除锁存」）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-switch-and-restart.ps1 -ClearLatch
+```
+
+---
+
+## 安全红线与已知边界
+
+- **零凭据接触**：全仓库脚本从不读取 `auth.json`、令牌或密钥；日志自动将邮箱格式脱敏为 `[REDACTED_ACCOUNT]`。
+- **绝不按进程名盲杀**：重启桌面端仅针对通过 `InstallLocation + SessionId + CreationDate(±2s)` 核验的非保护句柄；VS Code、Skydive、Windows 沙箱服务、Chrome 原生宿主严格隔离保护。
+- **Fail-Closed 持久锁存**：任何窗口歧义、快照漂移、切卡失败/结果未知、重启异常均会落盘锁存并立即停止，绝不自动重试；仅限人工核实后解除。
+- **系统托盘隐藏边界**：CC Switch 若被**隐藏到系统托盘**（而非普通最小化），UIA 树不可见，脚本会安全中止并等待下次触发或人工恢复窗口。
+- **旧版管理员计划任务迁移（常见问题）**：若本机此前曾以管理员权限注册过同名计划任务 `CC Switch 五小时额度检查`，在控制中心点击「启用 / 更新定时」时会触发防误改保护并提示：
+  ```text
+  UNMANAGED_TASK:Task owner, action or trigger differs. Refusing to modify.
+  ```
+  解决方法（只需一次）：
+  1. 在**管理员 PowerShell** 中注销旧任务：
+     ```powershell
+     Unregister-ScheduledTask -TaskPath '\' -TaskName 'CC Switch 五小时额度检查' -Confirm:$false
+     ```
+  2. 回到普通用户控制中心，重新点击 **「启用 / 更新定时」**。重建后的任务所有者为当前普通用户，后续无需管理员权限即可随时调整。
+- **开机自启**：本仓库默认不写入 Windows 启动项；如需登录自动启动实时监听器，请在了解行为后自行配置。
+
+---
+
+## 停用与回滚
+
+1. 打开控制中心，点击 **「停止实时监听」** 与 **「停用定时」**。
+2. 如需彻底移除计划任务，在普通 PowerShell 中执行：
+   ```powershell
+   Unregister-ScheduledTask -TaskPath '\' -TaskName 'CC Switch 五小时额度检查' -Confirm:$false
+   ```
+3. 删除桌面快捷方式与本仓库目录即可完全卸载（不会修改 CC Switch 或 Codex Desktop 本身安装文件）。
+
+---
+
+## 许可证与免责声明
+
+本项目基于 [MIT License](LICENSE) 开源。脚本通过 Windows UI Automation 与官方深链协议协同本地客户端，**仅限个人自有账号与合规场景使用**。客户端升级可能导致 UI 结构变化，届时脚本会按 Fail-Closed 原则安全中止，请先执行 `-ForceCheck` 验证兼容性。

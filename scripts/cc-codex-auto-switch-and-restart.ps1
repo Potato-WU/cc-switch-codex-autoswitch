@@ -1,0 +1,1770 @@
+# End-to-end controlled bound-card switch + targeted Codex desktop restart script (Windows PowerShell 5.1).
+# Pipeline:
+#   0. Cross-process single-instance mutex + persistent fail-closed lockout latch check
+#   1. Locate unique visible non-minimized Tauri Window / CC Switch -> Codex card page -> refresh active 5h quota
+#      (uses the configured threshold, plus optional identity-bound recent event evidence)
+#   2. Reuse windowfix candidate refresh (ChatGPT group only, conservative busy->ready fresh proof)
+#      -> return to Codex card page -> double-snapshot exact full-account bound-card mapping
+#      (preserves verbatim full-width/half-width card names; never guesses by short suffix; zero raw email output)
+#   3. Discover exact OpenAI.Codex desktop root process tree & AppX AUMID (strictly isolated from VS Code,
+#      Skydive, Windows sandbox service, and Chrome native host)
+#   4. Default SAFE dry-run unless -Apply is supplied; -Apply requires per-action confirmation bound to exact
+#      live ActiveCard -> TargetCard (interactive YES within TTL, or exact verbatim -ConfirmTargetCard)
+#      plus fresh Snapshot 3 pre-switch drift check
+#   5. Persist IN_PROGRESS latch -> single confirmed Invoke via windowfix switch probe (NO retry)
+#      -> post-switch read-only UI verification (target uniquely active, old card inactive)
+#   6. Only after verification, request graceful close of the original instance.
+#      Refuse forced termination. Verify relaunch and app-server readiness.
+#
+# Strict boundaries:
+# - Never modifies production scripts or Windows scheduled tasks.
+# - Never reads or outputs auth.json, tokens, credentials, or raw account emails.
+# - Verify continuation separately, with an independent per-turn receipt.
+# - Pass -LoadFunctionsOnly for pure offline synthetic unit tests.
+# Pure 7-bit ASCII source.
+
+param(
+    [switch]$Apply,
+    [switch]$UnattendedAutoSwitch,
+    [switch]$ForceCheck,
+    [ValidateRange(1, 99)]
+    [int]$QuotaThresholdPercent = 10,
+    [ValidateSet('LessThan', 'LessThanOrEqual')]
+    [string]$QuotaThresholdOperator = 'LessThan',
+    [string]$TriggerEventKey = '',
+    [ValidateRange(30,3600)][int]$WatcherCooldownSeconds = 180,
+    [switch]$BypassQuotaGateOnRecentUsageLimit,
+    [switch]$SkipRestart,
+    [switch]$RestoreWindowIfMinimized,
+    [string]$ConfirmTargetCard = '',
+    [int]$ConfirmTimeoutSec = 120,
+    [int]$MaxPreSwitchAgeSec = 120,
+    [string]$CandidateScriptPath = '',
+    [string]$SwitchProbeScriptPath = '',
+    [string]$LatchFilePath = '',
+    [switch]$ClearLatch,
+    [switch]$AutoContinueTasks,
+    [ValidateSet('DesktopUiResume', 'ExecResume')]
+    [string]$ContinuationMode = 'DesktopUiResume',
+    [int]$TaskLookbackMinutes = 60,
+    [switch]$IncludeAbortedTasks,
+    [switch]$AllowMultipleTasks,
+    [switch]$WaitForTaskCompletion,
+    [string]$ContinuationPrompt = '',
+    [switch]$LoadFunctionsOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'cc-codex-config.ps1')
+# ==============================================================================
+# Pure Helpers, Persistent Latch, Quota Parser & Process-Tree Isolation
+# ==============================================================================
+
+# Load the shared identity and page helpers in a module scope. No helper parameters
+# are bound in the parent scope.
+$mapLibPath = Join-Path $PSScriptRoot 'cc-codex-candidate-card-map.readonly.ps1'
+$ccMapLib = New-Module -ArgumentList $mapLibPath -ScriptBlock {
+    param($source)
+    . $source -LoadFunctionsOnly
+    Export-ModuleMember -Function ConvertTo-NormalizedFullAccount,Get-AccountSha256Prefix,Format-CardNameCodePoints,Select-UniqueCcSwitchTauriWindow,Assert-CodexCardPage
+}
+Import-Module $ccMapLib -Scope Local -DisableNameChecking
+
+function Test-CcRecentLimit($Task,[string]$Account,[datetime]$Now,[datetime]$LastSwitch) {
+    if ($null -eq $Task -or $Account -cnotmatch '^[0-9a-f]{12}$') { return $false }
+    foreach ($k in @('State','ThreadId','UnfinishedTurnId','LastEventTimestampUtc','LimitAccountHash')) {
+        if (!$Task.PSObject.Properties[$k] -or [string]::IsNullOrWhiteSpace([string]$Task.$k)) { return $false }
+    }
+    if ($Task.State -cne 'FAILED_USAGE_LIMIT' -or $Task.LimitAccountHash -cne $Account -or
+        $Task.LastEventTimestampUtc -isnot [datetime]) { return $false }
+    $when = $Task.LastEventTimestampUtc.ToUniversalTime()
+    return ($when -gt $LastSwitch -and $when -le $Now -and ($Now - $when).TotalSeconds -le 120)
+}
+
+function Assert-CcOriginalDesktop($Before,$After) {
+    if (!$Before.DesktopRunning -or !$After.DesktopRunning -or $Before.RootPid -le 0 -or
+        $Before.RootPid -ne $After.RootPid -or !$Before.CreatedUtc -or
+        $Before.CreatedUtc -ne $After.CreatedUtc -or $Before.ExpectedExe -ine $After.ExpectedExe -or
+        $Before.Aumid -cne $After.Aumid -or $After.TreePids -contains $PID) { throw 'DESKTOP_IDENTITY_CHANGED' }
+}
+
+function Test-CcPinnedDesktopProcessIdentity {
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [AllowNull()][string]$ProcessPath,
+        [Parameter(Mandatory = $true)][int]$ProcessSessionId,
+        [AllowNull()][Nullable[datetime]]$ProcessStartTimeUtc,
+        [Parameter(Mandatory = $true)][string]$ExpectedInstallLocation,
+        [Parameter(Mandatory = $true)][int]$ExpectedSessionId,
+        [AllowNull()][Nullable[datetime]]$ExpectedCreatedUtc,
+        [AllowEmptyCollection()][int[]]$ProtectedPids = @()
+    )
+    if ($ProcessId -le 0 -or $ProcessId -eq $PID) { return $false }
+    if ($ProtectedPids -contains $ProcessId) { return $false }
+    if ($ProcessSessionId -ne $ExpectedSessionId) { return $false }
+    if ([string]::IsNullOrWhiteSpace($ProcessPath) -or [string]::IsNullOrWhiteSpace($ExpectedInstallLocation)) { return $false }
+    $instPrefix = $ExpectedInstallLocation.TrimEnd('\') + '\'
+    if (-not $ProcessPath.StartsWith($instPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if ($null -eq $ProcessStartTimeUtc -or $null -eq $ExpectedCreatedUtc) { return $false }
+    if ([Math]::Abs(([datetime]$ProcessStartTimeUtc - [datetime]$ExpectedCreatedUtc).TotalMilliseconds) -gt 2000) { return $false }
+    return $true
+}
+
+function Test-QuotaTriggersSwitch {
+    param(
+        [Parameter(Mandatory = $true)][int]$RemainingPercent,
+        [int]$ThresholdPercent = 10,
+        [ValidateSet('LessThan', 'LessThanOrEqual')]
+        [string]$Operator = 'LessThan'
+    )
+    if ($ThresholdPercent -lt 1 -or $ThresholdPercent -gt 99) {
+        throw "QUOTA_THRESHOLD_OUT_OF_RANGE:ThresholdPercent ($ThresholdPercent) must be between 1 and 99."
+    }
+    if ($Operator -ceq 'LessThanOrEqual') {
+        return ($RemainingPercent -le $ThresholdPercent)
+    }
+    return ($RemainingPercent -lt $ThresholdPercent)
+}
+
+function Parse-FiveHourQuotaPercent {
+    param([AllowNull()][string]$Label)
+
+    if ([string]::IsNullOrWhiteSpace($Label)) {
+        throw 'QUOTA_PARSE_ERROR:Active quota label is empty.'
+    }
+    $hoursWord     = -join @([char]0x5C0F, [char]0x65F6)
+    $exhaustedWord = -join @([char]0x5DF2, [char]0x7528, [char]0x5B8C)
+    $remainWord    = -join @([char]0x5269, [char]0x4F59)
+
+    $patExhausted = '5\s*' + [regex]::Escape($hoursWord) + [regex]::Escape($exhaustedWord)
+    $patRemain    = '5\s*' + [regex]::Escape($hoursWord) + [regex]::Escape($remainWord) + '\s*(\d+)%'
+
+    if ($Label -match $patExhausted) {
+        return 0
+    }
+    if ($Label -match $patRemain) {
+        $pct = [int]$Matches[1]
+        if ($pct -lt 0 -or $pct -gt 100) {
+            throw "QUOTA_PARSE_ERROR:Parsed five-hour quota ($pct) is out of 0..100 range."
+        }
+        return $pct
+    }
+    throw 'QUOTA_PARSE_ERROR:Cannot parse five-hour remaining quota from active card label.'
+}
+
+function Read-AutoSwitchLatchFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return [pscustomobject]@{ IsLocked = $false; Status = 'CLEAR'; ReasonCode = ''; Detail = ''; TimestampUtc = '' }
+    }
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return [pscustomobject]@{ IsLocked = $true; Status = 'CORRUPT_LATCH'; ReasonCode = 'CORRUPT_LATCH'; Detail = 'Latch file exists but is empty.'; TimestampUtc = '' }
+        }
+        $obj = $raw | ConvertFrom-Json
+        $st = if ($null -ne $obj.PSObject.Properties['Status']) { [string]$obj.Status } else { 'UNKNOWN' }
+        return [pscustomobject]@{
+            IsLocked     = $true
+            Status       = $st
+            ReasonCode   = if ($null -ne $obj.PSObject.Properties['ReasonCode']) { [string]$obj.ReasonCode } else { $st }
+            Detail       = if ($null -ne $obj.PSObject.Properties['Detail']) { [string]$obj.Detail } else { '' }
+            TimestampUtc = if ($null -ne $obj.PSObject.Properties['TimestampUtc']) { [string]$obj.TimestampUtc } else { '' }
+        }
+    } catch {
+        return [pscustomobject]@{ IsLocked = $true; Status = 'CORRUPT_LATCH'; ReasonCode = 'CORRUPT_LATCH'; Detail = $_.Exception.Message; TimestampUtc = '' }
+    }
+}
+
+function Write-AutoSwitchLatchFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Status,
+        [Parameter(Mandatory = $true)][string]$ReasonCode,
+        [string]$Detail = '',
+        [string]$ActiveCardName = '',
+        [string]$TargetCardName = '',
+        [string]$TargetAccountHash = ''
+    )
+
+    # Never write raw emails or credentials to disk
+    $payload = [ordered]@{
+        Status            = $Status
+        ReasonCode        = $ReasonCode
+        Detail            = $ReasonCode
+        TargetAccountHash = $TargetAccountHash
+        TimestampUtc      = (Get-Date).ToUniversalTime().ToString('o')
+    }
+    $dir = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($dir) -and (-not (Test-Path -LiteralPath $dir))) {
+        [void](New-Item -ItemType Directory -Path $dir -Force)
+    }
+    $json = ($payload | ConvertTo-Json -Depth 4)
+    Write-CcAtomicText $Path $json
+}
+
+function Clear-AutoSwitchLatchFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        Remove-Item -LiteralPath $Path -Force
+    }
+}
+
+function Resolve-CodexDesktopTargetTree {
+    param(
+        [AllowEmptyCollection()][object[]]$AllProcesses = @(),
+        [Parameter(Mandatory = $true)][string]$ExpectedInstallLocation,
+        [Parameter(Mandatory = $true)][string]$ExpectedAumid
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ExpectedInstallLocation) -or [string]::IsNullOrWhiteSpace($ExpectedAumid)) {
+        throw 'CODEX_PACKAGE_UNAVAILABLE:Missing OpenAI.Codex InstallLocation or AUMID.'
+    }
+
+    $expectedExe = Join-Path (Join-Path $ExpectedInstallLocation 'app') 'ChatGPT.exe'
+    $byPid = @{}
+    foreach ($p in @($AllProcesses)) {
+        if ($null -eq $p) { continue }
+        $byPid[[int]$p.ProcessId] = $p
+    }
+
+    # 1. Identify strictly protected non-target processes (VS Code extension, Skydive & its descendants,
+    #    Windows sandbox service, Chrome native host)
+    $protectedSet = New-Object 'System.Collections.Generic.HashSet[int]'
+    $skydiveRoots = New-Object 'System.Collections.Generic.Queue[int]'
+
+    foreach ($p in @($AllProcesses)) {
+        if ($null -eq $p) { continue }
+        $pidVal = [int]$p.ProcessId
+        $name   = [string]$p.Name
+        $exe    = [string]$p.ExecutablePath
+        $cmd    = [string]$p.CommandLine
+
+        if ($name -ieq 'codex-windows-sandbox-service.exe') {
+            [void]$protectedSet.Add($pidVal)
+        } elseif ($exe -match '\\\.vscode\\extensions\\') {
+            [void]$protectedSet.Add($pidVal)
+        } elseif ($name -ieq 'extension-host.exe' -or $cmd -match 'codex-chrome-native-host') {
+            [void]$protectedSet.Add($pidVal)
+        } elseif ($name -ieq 'Skydive.exe') {
+            if ($protectedSet.Add($pidVal)) {
+                $skydiveRoots.Enqueue($pidVal)
+            }
+        }
+    }
+
+    # Include all descendants of Skydive.exe in protectedSet
+    while ($skydiveRoots.Count -gt 0) {
+        $curSky = $skydiveRoots.Dequeue()
+        foreach ($p in @($AllProcesses)) {
+            if ($null -eq $p) { continue }
+            if ([int]$p.ParentProcessId -eq $curSky -and $protectedSet.Add([int]$p.ProcessId)) {
+                $skydiveRoots.Enqueue([int]$p.ProcessId)
+            }
+        }
+    }
+
+    # 2. Identify root OpenAI.Codex desktop browser process(es): exact exe path AND no '--type=' argument
+    $roots = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($p in @($AllProcesses)) {
+        if ($null -eq $p) { continue }
+        if ([string]$p.ExecutablePath -ieq $expectedExe -and [string]::IsNullOrWhiteSpace([string]$p.CommandLine)) { throw 'DESKTOP_COMMAND_UNAVAILABLE' }
+        if ([string]$p.ExecutablePath -ieq $expectedExe -and ([string]$p.CommandLine -notmatch '--type=')) {
+            $roots.Add($p)
+        }
+    }
+    $rootArr = $roots.ToArray()
+
+    if ($rootArr.Count -gt 1) {
+        throw "AMBIGUOUS_CODEX_DESKTOP_ROOTS:Expected 0 or 1 OpenAI.Codex desktop root process (found $($rootArr.Count))."
+    }
+
+    $protectedArr = @($protectedSet | Sort-Object)
+
+    if ($rootArr.Count -eq 0) {
+        return [pscustomobject]@{
+            DesktopRunning = $false
+            RootPid        = 0
+            ExpectedExe    = $expectedExe
+            Aumid          = $ExpectedAumid
+            TreePids       = @()
+            ProtectedPids  = $protectedArr
+        }
+    }
+
+    $rootPid = [int]$rootArr[0].ProcessId
+    $treeSet = New-Object 'System.Collections.Generic.HashSet[int]'
+    $queue   = New-Object 'System.Collections.Generic.Queue[int]'
+    [void]$treeSet.Add($rootPid)
+    $queue.Enqueue($rootPid)
+
+    while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        foreach ($p in @($AllProcesses)) {
+            if ($null -eq $p) { continue }
+            if ([int]$p.ParentProcessId -eq $cur -and $treeSet.Add([int]$p.ProcessId)) {
+                $queue.Enqueue([int]$p.ProcessId)
+            }
+        }
+    }
+
+    foreach ($pp in $protectedArr) {
+        if ($treeSet.Contains($pp)) {
+            throw "PROTECTED_PROCESS_OVERLAP:Protected PID $pp appeared inside Codex desktop target tree; refusing to terminate."
+        }
+    }
+
+    $treeCreatedMap = @{}
+    foreach ($p in @($AllProcesses)) {
+        if ($null -eq $p) { continue }
+        $pidInt = [int]$p.ProcessId
+        if ($treeSet.Contains($pidInt) -and $p.PSObject.Properties['CreationDate'] -and $p.CreationDate) {
+            $treeCreatedMap[$pidInt] = ([datetime]$p.CreationDate).ToUniversalTime()
+        }
+    }
+
+    return [pscustomobject]@{
+        CreatedUtc        = if ($rootArr[0].PSObject.Properties['CreationDate'] -and $rootArr[0].CreationDate) { ([datetime]$rootArr[0].CreationDate).ToUniversalTime() } else { $null }
+        DesktopRunning    = $true
+        RootPid           = $rootPid
+        ExpectedExe       = $expectedExe
+        Aumid             = $ExpectedAumid
+        TreePids          = @($treeSet | Sort-Object)
+        TreeCreatedUtcMap = $treeCreatedMap
+        ProtectedPids     = $protectedArr
+    }
+}
+
+function New-PipelineResult {
+    param(
+        [Parameter(Mandatory = $true)][string]$Status,
+        [Parameter(Mandatory = $true)][string]$ReasonCode,
+        [Parameter(Mandatory = $true)][string]$Detail,
+        [string]$ActiveCardName = '',
+        [string]$TargetCardName = '',
+        [string]$TargetCardCodePoints = '',
+        [string]$ActiveAccountHash = '',
+        [string]$TargetAccountHash = '',
+        $ActiveRemaining = $null,
+        $CandidateRemaining = $null,
+        [string]$CandidateReset = '',
+        $CandidateMinutes = $null,
+        [int]$CodexOldRootPid = 0,
+        [int]$CodexOldTreeCount = 0,
+        [int]$CodexNewRootPid = 0,
+        [string]$CodexAumid = '',
+        [bool]$SwitchInvoked = $false,
+        [bool]$PostSwitchUiVerified = $false,
+        [bool]$RestartInvoked = $false,
+        [bool]$RestartVerified = $false,
+        [bool]$SessionContinuationVerified = $false,
+        [int]$DetectedUnfinishedTaskCount = 0,
+        [string]$DetectedUnfinishedThreadIds = '',
+        [string]$ContinuationStatus = 'NOT_RUN',
+        [int]$ResumedTaskCount = 0,
+        [bool]$LatchActive = $false
+    )
+
+    return [pscustomobject]@{
+        Status                      = $Status
+        ReasonCode                  = $ReasonCode
+        Detail                      = $Detail
+        ActiveCardName              = $ActiveCardName
+        TargetCardName              = $TargetCardName
+        TargetCardCodePoints        = $TargetCardCodePoints
+        ActiveAccountSha256Prefix   = $ActiveAccountHash
+        TargetAccountSha256Prefix   = $TargetAccountHash
+        ActiveFiveHourRemaining     = $ActiveRemaining
+        CandidateRemaining          = $CandidateRemaining
+        CandidateReset              = $CandidateReset
+        CandidateMinutes            = $CandidateMinutes
+        CodexOldRootPid             = $CodexOldRootPid
+        CodexOldTreeCount           = $CodexOldTreeCount
+        CodexNewRootPid             = $CodexNewRootPid
+        CodexAumid                  = $CodexAumid
+        SwitchInvoked               = $SwitchInvoked
+        PostSwitchUiVerified        = $PostSwitchUiVerified
+        RestartInvoked              = $RestartInvoked
+        RestartVerified             = $RestartVerified
+        DetectedUnfinishedTaskCount = $DetectedUnfinishedTaskCount
+        DetectedUnfinishedThreadIds = $DetectedUnfinishedThreadIds
+        ContinuationStatus          = $ContinuationStatus
+        ResumedTaskCount            = $ResumedTaskCount
+        SessionContinuationVerified = $SessionContinuationVerified
+        LatchActive                 = $LatchActive
+    }
+}
+
+function Invoke-AutoSwitchAndRestartCore {
+    param(
+        [switch]$Apply,
+        [switch]$UnattendedAutoSwitch,
+        [switch]$ForceCheck,
+        [int]$QuotaThresholdPercent = 10,
+        [ValidateSet('LessThan', 'LessThanOrEqual')]
+        [string]$QuotaThresholdOperator = 'LessThan',
+        [string]$TriggerEventKey = '',
+        [switch]$AllowMultipleTasks,
+        [ValidateRange(30,3600)][int]$WatcherCooldownSeconds = 180,
+        [switch]$BypassQuotaGateOnRecentUsageLimit,
+        [switch]$SkipRestart,
+        [switch]$AutoContinueTasks,
+        [string]$ContinuationMode = 'DesktopUiResume',
+        [string]$ConfirmTargetCard = '',
+        [int]$ConfirmTimeoutSec = 120,
+        [int]$MaxPreSwitchAgeSec = 120,
+        [Parameter(Mandatory = $true)][string]$LatchFilePath,
+        [Parameter(Mandatory = $true)][scriptblock]$ClockProvider,
+        [Parameter(Mandatory = $true)][scriptblock]$ActiveQuotaProvider,
+        [Parameter(Mandatory = $true)][scriptblock]$CandidateMapProvider,
+        [Parameter(Mandatory = $true)][scriptblock]$CodexTreeProvider,
+        [Parameter(Mandatory = $true)][scriptblock]$ConfirmProvider,
+        [Parameter(Mandatory = $true)][scriptblock]$PreSwitchVerifyProvider,
+        [Parameter(Mandatory = $true)][scriptblock]$SwitchInvokeProvider,
+        [Parameter(Mandatory = $true)][scriptblock]$PostSwitchVerifyProvider,
+        [Parameter(Mandatory = $true)][scriptblock]$CodexRestartProvider,
+        [AllowNull()][scriptblock]$PreRestartTaskProvider = $null,
+        [AllowNull()][scriptblock]$TaskContinuationProvider = $null
+    )
+
+    # 0. Check persistent lockout latch first (fail closed!)
+    $latch = Read-AutoSwitchLatchFile -Path $LatchFilePath
+    if ($latch.IsLocked) {
+        return New-PipelineResult -Status 'BLOCKED' -ReasonCode 'LATCHED_REQUIRES_MANUAL_CLEAR' `
+            -Detail ("Persistent safety latch is active (status=$($latch.Status), reason=$($latch.ReasonCode), detail=$($latch.Detail)). Inspect real state and pass -ClearLatch before retrying.") `
+            -LatchActive $true
+    }
+    if ($ContinuationMode -cnotin @('DesktopUiResume','ExecResume','QueueResume') -or $QuotaThresholdOperator -cnotin @('LessThan','LessThanOrEqual')) { throw 'INVALID_MODE_OR_OPERATOR' }
+    $guardPath = $LatchFilePath + '.guard'
+    $lastSwitch = [datetime]::MinValue
+    if (Test-Path -LiteralPath $guardPath) {
+        try {
+            $lastSwitch = [datetime]::ParseExact([IO.File]::ReadAllText($guardPath),'o',[cultureinfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        } catch { return New-PipelineResult -Status BLOCKED -ReasonCode GUARD_INVALID -Detail 'Invalid switch timestamp.' }
+        if ($UnattendedAutoSwitch -and (([datetime](& $ClockProvider)).ToUniversalTime() - $lastSwitch).TotalSeconds -lt $WatcherCooldownSeconds) {
+            return New-PipelineResult -Status BLOCKED -ReasonCode COOLDOWN_ACTIVE -Detail 'Shared cooldown active.'
+        }
+    }
+    # 1. Live active 5-hour quota refresh & threshold check (weekly quota NEVER triggers)
+    $activeCheck = $null
+    try {
+        $activeCheck = & $ActiveQuotaProvider
+    } catch {
+        return New-PipelineResult -Status 'FAILED' -ReasonCode 'ACTIVE_QUOTA_CHECK_FAILED' -Detail $_.Exception.Message
+    }
+
+    if ($null -eq $activeCheck -or (-not [bool]$activeCheck.FreshRefreshVerified)) {
+        return New-PipelineResult -Status 'FAILED' -ReasonCode 'ACTIVE_QUOTA_NOT_FRESH' `
+            -Detail 'Could not verify fresh live five-hour quota refresh (cached values are rejected).'
+    }
+
+    $quotaAt = ([datetime](& $ClockProvider)).ToUniversalTime()
+    $activePct = [int]$activeCheck.FiveHourRemaining
+    if ($activePct -lt 0 -or $activePct -gt 100) {
+        return New-PipelineResult -Status 'FAILED' -ReasonCode 'ACTIVE_QUOTA_OUT_OF_RANGE' `
+            -Detail "Active five-hour remaining ($activePct) is out of 0..100 range."
+    }
+
+    $quotaTriggered = Test-QuotaTriggersSwitch -RemainingPercent $activePct -ThresholdPercent $QuotaThresholdPercent -Operator $QuotaThresholdOperator
+    $usageLimitOverrideActive = $false
+    if ((-not $quotaTriggered) -and (-not $ForceCheck) -and $BypassQuotaGateOnRecentUsageLimit -and $null -ne $PreRestartTaskProvider) {
+        try {
+            $checkNowUtc = ([datetime](& $ClockProvider)).ToUniversalTime()
+            $ulSnap = & $PreRestartTaskProvider
+            $ulTasks = if ($null -ne $ulSnap -and $null -ne $ulSnap.PSObject.Properties['UnfinishedTasks']) { @($ulSnap.UnfinishedTasks) } elseif ($null -ne $ulSnap) { @($ulSnap) } else { @() }
+            $eligible = @($ulTasks | Where-Object { (Test-CcRecentLimit $_ $activeCheck.ActiveAccountSha256Prefix $checkNowUtc $lastSwitch) -and
+                (!$TriggerEventKey -or $TriggerEventKey -ceq (Get-CcLimitEventKey $_.ThreadId $_.UnfinishedTurnId $_.LastEventTimestampUtc)) })
+            if ($eligible.Count -eq 1) { $usageLimitOverrideActive = $true; $limitEvent = $eligible[0] }
+        } catch {}
+    }
+
+    if ((-not $quotaTriggered) -and (-not $ForceCheck) -and (-not $usageLimitOverrideActive)) {
+        $opSym = if ($QuotaThresholdOperator -ceq 'LessThanOrEqual') { '<=' } else { '<' }
+        return New-PipelineResult -Status 'NO_SWITCH_NEEDED' -ReasonCode 'QUOTA_SUFFICIENT' `
+            -Detail "Active five-hour remaining is $activePct% (does not trigger $opSym $QuotaThresholdPercent%); no candidate scan, switch, or restart performed." `
+            -ActiveCardName ([string]$activeCheck.ActiveCardName) `
+            -ActiveAccountHash ([string]$activeCheck.ActiveAccountSha256Prefix) `
+            -ActiveRemaining $activePct
+    }
+
+    # 2. Candidate refresh + exact full-account double-snapshot bound-card mapping
+    $mapped = $null
+    try {
+        $mapped = & $CandidateMapProvider $activeCheck
+    } catch {
+        return New-PipelineResult -Status 'FAILED' -ReasonCode 'CANDIDATE_MAPPING_FAILED' -Detail $_.Exception.Message `
+            -ActiveCardName ([string]$activeCheck.ActiveCardName) `
+            -ActiveAccountHash ([string]$activeCheck.ActiveAccountSha256Prefix) `
+            -ActiveRemaining $activePct
+    }
+
+    if ($null -eq $mapped -or [string]$mapped.Status -cne 'MAPPED') {
+        $rc = if ($null -ne $mapped -and (-not [string]::IsNullOrWhiteSpace([string]$mapped.ReasonCode))) { [string]$mapped.ReasonCode } else { 'CANDIDATE_MAPPING_FAILED' }
+        $dt = if ($null -ne $mapped -and (-not [string]::IsNullOrWhiteSpace([string]$mapped.Detail))) { [string]$mapped.Detail } else { 'Candidate mapping did not succeed.' }
+        return New-PipelineResult -Status 'FAILED' -ReasonCode $rc -Detail $dt `
+            -ActiveCardName ([string]$activeCheck.ActiveCardName) `
+            -ActiveAccountHash ([string]$activeCheck.ActiveAccountSha256Prefix) `
+            -ActiveRemaining $activePct
+    }
+    if ($mapped.ActiveAccountSha256Prefix -cne $activeCheck.ActiveAccountSha256Prefix -or
+        $mapped.ActiveCardName -cne $activeCheck.ActiveCardName -or
+        $mapped.AccountSha256Prefix -ceq $mapped.ActiveAccountSha256Prefix -or
+        ($activeCheck.PSObject.Properties['WindowHwnd'] -and
+            ($activeCheck.WindowHwnd -ne $mapped.WindowHwnd -or $activeCheck.WindowProcessId -ne $mapped.WindowProcessId))) {
+        return New-PipelineResult -Status ABORTED -ReasonCode ACTIVE_IDENTITY_CHANGED -Detail 'Active account changed after quota check.'
+    }
+    if (Test-QuotaTriggersSwitch -RemainingPercent $mapped.CandidateRemaining -ThresholdPercent $QuotaThresholdPercent -Operator $QuotaThresholdOperator) {
+        return New-PipelineResult -Status ABORTED -ReasonCode TARGET_QUOTA_LOW -Detail 'Candidate meets the switching threshold.'
+    }
+    if (-not [bool]$mapped.ReadyForDirectVisibleSwitch) {
+        return New-PipelineResult -Status 'FAILED' -ReasonCode 'TARGET_CARD_NOT_VISIBLE_OR_DISABLED' `
+            -Detail 'Mapped target card is offscreen or its switch button is disabled.' `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes
+    }
+
+    # 3. Discover exact Codex desktop process tree (unless -SkipRestart)
+    $codexTree = $null
+    $oldRootPid = 0
+    $oldTreeCount = 0
+    $aumid = ''
+    if (-not $SkipRestart) {
+        try {
+            $codexTree = & $CodexTreeProvider
+            $oldRootPid = [int]$codexTree.RootPid
+            $oldTreeCount = @($codexTree.TreePids).Count
+            $aumid = [string]$codexTree.Aumid
+        } catch {
+            $msg = $_.Exception.Message
+            $rc = 'CODEX_DISCOVERY_FAILED'
+            $ci = $msg.IndexOf(':')
+            if ($ci -gt 0 -and $msg.Substring(0, $ci) -cmatch '^[A-Z0-9_]+$') {
+                $rc = $msg.Substring(0, $ci)
+                $msg = $msg.Substring($ci + 1)
+            }
+            return New-PipelineResult -Status 'FAILED' -ReasonCode $rc -Detail $msg `
+                -ActiveCardName ([string]$mapped.ActiveCardName) `
+                -TargetCardName ([string]$mapped.CardName) `
+                -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+                -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+                -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+                -ActiveRemaining $activePct `
+                -CandidateRemaining $mapped.CandidateRemaining `
+                -CandidateReset ([string]$mapped.CandidateReset) `
+                -CandidateMinutes $mapped.CandidateMinutes
+        }
+    }
+
+    # 3B. Pre-Restart Unfinished Codex Desktop Task Snapshot (read-only)
+    $preRestartTasks = @()
+    $preTaskIdsStr = ''
+    if ($null -ne $PreRestartTaskProvider) {
+        try {
+            $taskSnap = & $PreRestartTaskProvider
+            if ($null -ne $taskSnap -and $null -ne $taskSnap.PSObject.Properties['UnfinishedTasks']) {
+                $preRestartTasks = @($taskSnap.UnfinishedTasks)
+            } elseif ($null -ne $taskSnap) {
+                $preRestartTasks = @($taskSnap)
+            }
+            $preTaskIdsStr = (@($preRestartTasks | ForEach-Object { [string]$_.ThreadId }) -join ',')
+        } catch {
+            if ($AutoContinueTasks) { return New-PipelineResult -Status BLOCKED -ReasonCode TASK_SCAN_FAILED -Detail 'Task snapshot failed.' }
+        }
+    }
+    if ($AutoContinueTasks -and $preRestartTasks.Count -gt 1 -and !$AllowMultipleTasks) {
+        return New-PipelineResult -Status BLOCKED -ReasonCode MULTIPLE_UNFINISHED_TASKS_AMBIGUOUS -Detail 'Resolve multiple unfinished tasks before switching.'
+    }
+    # 4. Safe Dry-Run exit when -Apply is NOT set
+    if (-not $Apply) {
+        return New-PipelineResult -Status 'DRY_RUN_READY' -ReasonCode 'OK' `
+            -Detail 'Dry-run complete: active quota, candidate mapping, switch readiness, Codex desktop tree, and unfinished task scan verified. Pass -Apply to execute with confirmation.' `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexOldRootPid $oldRootPid `
+            -CodexOldTreeCount $oldTreeCount `
+            -CodexAumid $aumid `
+            -DetectedUnfinishedTaskCount $preRestartTasks.Count `
+            -DetectedUnfinishedThreadIds $preTaskIdsStr `
+            -ContinuationStatus 'DRY_RUN_DETECTED'
+    }
+
+    # 5. Per-action confirmation (or explicit -UnattendedAutoSwitch for zero-human hands-free mode)
+    $proposedAt = [datetime](& $ClockProvider)
+    $confirmedAt = $proposedAt
+
+    if ($UnattendedAutoSwitch) {
+        # Explicit opt-in hands-free mode: still strictly subject to <10% gate, double-snapshot mapping,
+        # Snapshot 3 pre-switch drift check, persistent latch, post-switch UI verify, and scoped restart.
+        if (-not [string]::IsNullOrWhiteSpace($ConfirmTargetCard) -and ($ConfirmTargetCard -cne [string]$mapped.CardName)) {
+            return New-PipelineResult -Status 'ABORTED' -ReasonCode 'CONFIRMED_TARGET_MISMATCH' `
+                -Detail 'Supplied -ConfirmTargetCard does not strictly match live mapped full card name.' `
+                -ActiveCardName ([string]$mapped.ActiveCardName) `
+                -TargetCardName ([string]$mapped.CardName) `
+                -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+                -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+                -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+                -ActiveRemaining $activePct `
+                -CandidateRemaining $mapped.CandidateRemaining `
+                -CandidateReset ([string]$mapped.CandidateReset) `
+                -CandidateMinutes $mapped.CandidateMinutes `
+                -CodexOldRootPid $oldRootPid `
+                -CodexOldTreeCount $oldTreeCount `
+                -CodexAumid $aumid
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($ConfirmTargetCard)) {
+        if ($ConfirmTargetCard -cne [string]$mapped.CardName) {
+            return New-PipelineResult -Status 'ABORTED' -ReasonCode 'CONFIRMED_TARGET_MISMATCH' `
+                -Detail 'Supplied -ConfirmTargetCard does not strictly match live mapped full card name (full-width/half-width sensitive).' `
+                -ActiveCardName ([string]$mapped.ActiveCardName) `
+                -TargetCardName ([string]$mapped.CardName) `
+                -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+                -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+                -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+                -ActiveRemaining $activePct `
+                -CandidateRemaining $mapped.CandidateRemaining `
+                -CandidateReset ([string]$mapped.CandidateReset) `
+                -CandidateMinutes $mapped.CandidateMinutes `
+                -CodexOldRootPid $oldRootPid `
+                -CodexOldTreeCount $oldTreeCount `
+                -CodexAumid $aumid
+        }
+    } else {
+        $proposal = [pscustomobject]@{
+            ActiveCardName            = [string]$mapped.ActiveCardName
+            TargetCardName            = [string]$mapped.CardName
+            TargetCardCodePoints      = [string]$mapped.CardNameCodePoints
+            ActiveFiveHourRemaining   = $activePct
+            CandidateRemaining        = $mapped.CandidateRemaining
+            CandidateReset            = [string]$mapped.CandidateReset
+            WillRestartCodexDesktop   = (-not $SkipRestart) -and ($null -ne $codexTree) -and [bool]$codexTree.DesktopRunning
+            CodexOldRootPid           = $oldRootPid
+            CodexOldTreeCount         = $oldTreeCount
+            CodexAumid                = $aumid
+            ProposedAtUtc             = $proposedAt
+            ExpiresAtUtc              = $proposedAt.AddSeconds($ConfirmTimeoutSec)
+        }
+        $confirmRes = & $ConfirmProvider $proposal
+        $confirmedAt = [datetime](& $ClockProvider)
+        if ($null -eq $confirmRes -or (-not [bool]$confirmRes.Approved) -or
+            $confirmedAt -lt $proposedAt -or $confirmedAt -gt $proposal.ExpiresAtUtc) {
+            return New-PipelineResult -Status 'ABORTED' -ReasonCode 'CONFIRMATION_REJECTED_OR_EXPIRED' `
+                -Detail 'User did not approve the exact switch/restart proposal within the confirmation window.' `
+                -ActiveCardName ([string]$mapped.ActiveCardName) `
+                -TargetCardName ([string]$mapped.CardName) `
+                -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+                -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+                -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+                -ActiveRemaining $activePct `
+                -CandidateRemaining $mapped.CandidateRemaining `
+                -CandidateReset ([string]$mapped.CandidateReset) `
+                -CandidateMinutes $mapped.CandidateMinutes `
+                -CodexOldRootPid $oldRootPid `
+                -CodexOldTreeCount $oldTreeCount `
+                -CodexAumid $aumid
+        }
+    }
+
+    # 6. Immediate Pre-Switch Drift Check (Snapshot 3 + confirmation age check)
+    $preSwitchNow = [datetime](& $ClockProvider)
+    if ($preSwitchNow -lt $confirmedAt -or ($preSwitchNow - $confirmedAt).TotalSeconds -gt $MaxPreSwitchAgeSec) {
+        return New-PipelineResult -Status 'ABORTED' -ReasonCode 'CONFIRMATION_EXPIRED_BEFORE_SWITCH' `
+            -Detail 'Clock regression or confirmation exceeded max pre-switch age.' `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexOldRootPid $oldRootPid `
+            -CodexOldTreeCount $oldTreeCount `
+            -CodexAumid $aumid
+    }
+
+    $preVerify = $null
+    try {
+        $preVerify = & $PreSwitchVerifyProvider $mapped
+    } catch {
+        return New-PipelineResult -Status 'ABORTED' -ReasonCode 'PRE_SWITCH_STATE_DRIFT' -Detail $_.Exception.Message `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexOldRootPid $oldRootPid `
+            -CodexOldTreeCount $oldTreeCount `
+            -CodexAumid $aumid
+    }
+
+    if ($null -eq $preVerify -or (-not [bool]$preVerify.StillValid)) {
+        $dt = if ($null -ne $preVerify -and (-not [string]::IsNullOrWhiteSpace([string]$preVerify.Detail))) { [string]$preVerify.Detail } else { 'UI state drifted before switch Invoke.' }
+        return New-PipelineResult -Status 'ABORTED' -ReasonCode 'PRE_SWITCH_STATE_DRIFT' -Detail $dt `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexOldRootPid $oldRootPid `
+            -CodexOldTreeCount $oldTreeCount `
+            -CodexAumid $aumid
+    }
+    $beforeInvoke = ([datetime](& $ClockProvider)).ToUniversalTime()
+    if ($beforeInvoke -lt $quotaAt -or ($beforeInvoke - $quotaAt).TotalSeconds -gt $MaxPreSwitchAgeSec -or
+        ($usageLimitOverrideActive -and !(Test-CcRecentLimit $limitEvent $activeCheck.ActiveAccountSha256Prefix $beforeInvoke $lastSwitch))) {
+        return New-PipelineResult -Status ABORTED -ReasonCode QUOTA_EVIDENCE_EXPIRED -Detail 'Refresh required.'
+    }
+    # 7. Write persistent IN_PROGRESS latch BEFORE single switch Invoke (NO retry on failure/uncertainty!)
+    Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'SWITCH_IN_PROGRESS' -ReasonCode 'SWITCH_IN_PROGRESS' `
+        -Detail 'Invoking single card switch.' `
+        -ActiveCardName ([string]$mapped.ActiveCardName) `
+        -TargetCardName ([string]$mapped.CardName) `
+        -TargetAccountHash ([string]$mapped.AccountSha256Prefix)
+    Write-CcAtomicText $guardPath $beforeInvoke.ToString('o')
+    $switchInvoked = $true
+    try {
+        $swRes = & $SwitchInvokeProvider $mapped
+        if ($null -eq $swRes -or (-not [bool]$swRes.InvokedOk)) {
+            $errDetail = if ($null -ne $swRes -and (-not [string]::IsNullOrWhiteSpace([string]$swRes.Detail))) { [string]$swRes.Detail } else { 'Switch invoke returned failure or uncertain status.' }
+            Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'LOCKED_UNKNOWN_STATE' -ReasonCode 'LOCKED_SWITCH_UNCERTAIN' `
+                -Detail $errDetail `
+                -ActiveCardName ([string]$mapped.ActiveCardName) `
+                -TargetCardName ([string]$mapped.CardName) `
+                -TargetAccountHash ([string]$mapped.AccountSha256Prefix)
+            return New-PipelineResult -Status 'UNKNOWN_LOCKED' -ReasonCode 'LOCKED_SWITCH_UNCERTAIN' `
+                -Detail ($errDetail + ' Automatic retry and Codex restart are forbidden until manual inspection and -ClearLatch.') `
+                -ActiveCardName ([string]$mapped.ActiveCardName) `
+                -TargetCardName ([string]$mapped.CardName) `
+                -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+                -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+                -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+                -ActiveRemaining $activePct `
+                -CandidateRemaining $mapped.CandidateRemaining `
+                -CandidateReset ([string]$mapped.CandidateReset) `
+                -CandidateMinutes $mapped.CandidateMinutes `
+                -CodexOldRootPid $oldRootPid `
+                -CodexOldTreeCount $oldTreeCount `
+                -CodexAumid $aumid `
+                -SwitchInvoked $true -PostSwitchUiVerified $false -RestartInvoked $false -RestartVerified $false -LatchActive $true
+        }
+    } catch {
+        $errDetail = $_.Exception.Message
+        Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'LOCKED_UNKNOWN_STATE' -ReasonCode 'LOCKED_SWITCH_UNCERTAIN' `
+            -Detail $errDetail `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix)
+        return New-PipelineResult -Status 'UNKNOWN_LOCKED' -ReasonCode 'LOCKED_SWITCH_UNCERTAIN' `
+            -Detail ($errDetail + ' Automatic retry and Codex restart are forbidden until manual inspection and -ClearLatch.') `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexOldRootPid $oldRootPid `
+            -CodexOldTreeCount $oldTreeCount `
+            -CodexAumid $aumid `
+            -SwitchInvoked $true -PostSwitchUiVerified $false -RestartInvoked $false -RestartVerified $false -LatchActive $true
+    }
+
+    # 8. Post-Switch Read-Only UI Verification (MUST pass before Codex restart!)
+    $postVerified = $false
+    $postDetail = ''
+    try {
+        $postRes = & $PostSwitchVerifyProvider $mapped
+        $postVerified = ($null -ne $postRes) -and [bool]$postRes.Verified
+        $postDetail = if ($null -ne $postRes) { [string]$postRes.Detail } else { 'Empty post-switch verification result.' }
+    } catch {
+        $postVerified = $false
+        $postDetail = $_.Exception.Message
+    }
+
+    if (-not $postVerified) {
+        Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'LOCKED_UNKNOWN_STATE' -ReasonCode 'LOCKED_POST_SWITCH_UNVERIFIED' `
+            -Detail $postDetail `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix)
+        return New-PipelineResult -Status 'UNKNOWN_LOCKED' -ReasonCode 'LOCKED_POST_SWITCH_UNVERIFIED' `
+            -Detail ($postDetail + ' Codex restart is forbidden until manual inspection and -ClearLatch.') `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexOldRootPid $oldRootPid `
+            -CodexOldTreeCount $oldTreeCount `
+            -CodexAumid $aumid `
+            -SwitchInvoked $true -PostSwitchUiVerified $false -RestartInvoked $false -RestartVerified $false -LatchActive $true
+    }
+
+    Write-CcAtomicText $guardPath (([datetime](& $ClockProvider)).ToUniversalTime().ToString('o'))
+    # 9. Verified switch with optional restart.
+    if ($SkipRestart) {
+        Clear-AutoSwitchLatchFile -Path $LatchFilePath
+        return New-PipelineResult -Status 'SWITCH_VERIFIED_NO_RESTART' -ReasonCode 'OK' `
+            -Detail 'Card switch verified in CC Switch UI; Codex restart skipped per -SkipRestart.' `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $false -RestartVerified $false -LatchActive $false
+    }
+
+    if ($null -eq $codexTree -or (-not [bool]$codexTree.DesktopRunning)) {
+        Clear-AutoSwitchLatchFile -Path $LatchFilePath
+        return New-PipelineResult -Status 'SWITCH_VERIFIED_DESKTOP_NOT_RUNNING' -ReasonCode 'OK' `
+            -Detail 'Card switch verified in CC Switch UI; OpenAI.Codex desktop app was not running, so no restart was needed.' `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexAumid $aumid `
+            -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $false -RestartVerified $false -LatchActive $false
+    }
+
+    # Re-capture freshest unfinished Codex Desktop task list right before stopping Codex Desktop
+    if ($null -ne $PreRestartTaskProvider) {
+        try {
+            $freshTaskSnap = & $PreRestartTaskProvider
+            if ($null -ne $freshTaskSnap -and $null -ne $freshTaskSnap.PSObject.Properties['UnfinishedTasks']) {
+                $preRestartTasks = @($freshTaskSnap.UnfinishedTasks)
+            } elseif ($null -ne $freshTaskSnap) {
+                $preRestartTasks = @($freshTaskSnap)
+            }
+            $preTaskIdsStr = (@($preRestartTasks | ForEach-Object { [string]$_.ThreadId }) -join ',')
+            if ($AutoContinueTasks -and $preRestartTasks.Count -gt 1 -and !$AllowMultipleTasks) { throw 'AMBIGUOUS_TASKS' }
+        } catch {
+            Write-AutoSwitchLatchFile $LatchFilePath 'LOCKED_TASK_SCAN' 'TASK_SCAN_FAILED'
+            return New-PipelineResult -Status UNKNOWN_LOCKED -ReasonCode TASK_SCAN_FAILED -Detail 'Cannot verify unfinished tasks, restart stopped.' -LatchActive $true
+        }
+    }
+
+    # 10. Targeted Safe Codex Desktop Restart (scoped PID tree + AUMID relaunch)
+    Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'RESTART_IN_PROGRESS' -ReasonCode 'RESTART_IN_PROGRESS' `
+        -Detail "Restarting OpenAI.Codex desktop process tree (root=$oldRootPid)." `
+        -ActiveCardName ([string]$mapped.ActiveCardName) `
+        -TargetCardName ([string]$mapped.CardName) `
+        -TargetAccountHash ([string]$mapped.AccountSha256Prefix)
+
+    # ExecResume runs BEFORE relaunching Codex Desktop (zero thread-writer-lock conflict);
+    # DesktopUiResume runs AFTER relaunching Codex Desktop (injects natively into ProseMirror composer, zero CLI lock).
+    $earlyCb = if ($AutoContinueTasks -and $null -ne $TaskContinuationProvider -and $preRestartTasks.Count -gt 0 -and $ContinuationMode -ceq 'ExecResume') { $TaskContinuationProvider } else { $null }
+    $restartRes = $null
+    try {
+        $restartRes = & $CodexRestartProvider $codexTree $preRestartTasks $earlyCb
+    } catch {
+        $rErr = $_.Exception.Message
+        Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'LOCKED_RESTART_UNCERTAIN' -ReasonCode 'LOCKED_RESTART_FAILED' `
+            -Detail $rErr `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix)
+        return New-PipelineResult -Status 'UNKNOWN_LOCKED' -ReasonCode 'LOCKED_RESTART_FAILED' `
+            -Detail ($rErr + ' Switch succeeded, but Codex desktop restart failed or is uncertain; inspect and run -ClearLatch.') `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexOldRootPid $oldRootPid `
+            -CodexOldTreeCount $oldTreeCount `
+            -CodexAumid $aumid `
+            -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $true -RestartVerified $false -LatchActive $true
+    }
+
+    if ($null -eq $restartRes -or (-not [bool]$restartRes.RestartVerified) -or [int]$restartRes.NewRootPid -le 0 -or [int]$restartRes.NewRootPid -eq $oldRootPid) {
+        $rCode = if ($null -ne $restartRes -and (-not [string]::IsNullOrWhiteSpace([string]$restartRes.ReasonCode))) { [string]$restartRes.ReasonCode } else { 'LOCKED_RESTART_FAILED' }
+        $rDet  = if ($null -ne $restartRes -and (-not [string]::IsNullOrWhiteSpace([string]$restartRes.Detail))) { [string]$restartRes.Detail } else { 'Codex desktop restart could not be verified.' }
+        Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'LOCKED_RESTART_UNCERTAIN' -ReasonCode $rCode `
+            -Detail $rDet `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix)
+        return New-PipelineResult -Status 'UNKNOWN_LOCKED' -ReasonCode $rCode `
+            -Detail ($rDet + ' Inspect Codex desktop state and run -ClearLatch before retrying.') `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexOldRootPid $oldRootPid `
+            -CodexOldTreeCount $oldTreeCount `
+            -CodexAumid $aumid `
+            -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $true -RestartVerified $false -LatchActive $true
+    }
+
+    # Switch + Restart succeeded -> clear switch/restart latch cleanly
+    Write-CcAtomicText $guardPath (([datetime](& $ClockProvider)).ToUniversalTime().ToString('o'))
+    Clear-AutoSwitchLatchFile -Path $LatchFilePath
+
+    # 11. Stage 3: Post-Restart Unfinished Task Continuation (when -AutoContinueTasks is supplied)
+    if ($AutoContinueTasks -and $null -ne $TaskContinuationProvider) {
+        $contRes = $null
+        $hasEarlyCont = ($null -ne $restartRes) -and ($null -ne $restartRes.PSObject.Properties['EarlyContinuationResult']) -and ($null -ne $restartRes.EarlyContinuationResult)
+        if ($hasEarlyCont) {
+            $contRes = $restartRes.EarlyContinuationResult
+        } elseif ($ContinuationMode -ceq 'ExecResume' -and $preRestartTasks.Count -gt 0) {
+            return New-PipelineResult -Status SWITCH_RESTART_OK_CONTINUATION_UNVERIFIED -ReasonCode EXEC_EARLY_RESULT_MISSING -Detail 'No pre-launch result. No retry.'
+        } else {
+            $restartDoneUtc = [datetime](& $ClockProvider)
+            try {
+                $contRes = & $TaskContinuationProvider $preRestartTasks $restartDoneUtc
+            } catch {
+                return New-PipelineResult -Status 'SWITCH_RESTART_OK_CONTINUATION_UNVERIFIED' -ReasonCode 'CONTINUATION_EXEC_FAILED' `
+                    -Detail ("Switch and restart succeeded, but task continuation threw: $($_.Exception.Message)") `
+                    -ActiveCardName ([string]$mapped.ActiveCardName) `
+                    -TargetCardName ([string]$mapped.CardName) `
+                    -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+                    -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+                    -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+                    -ActiveRemaining $activePct `
+                    -CandidateRemaining $mapped.CandidateRemaining `
+                    -CandidateReset ([string]$mapped.CandidateReset) `
+                    -CandidateMinutes $mapped.CandidateMinutes `
+                    -CodexOldRootPid $oldRootPid `
+                    -CodexOldTreeCount $oldTreeCount `
+                    -CodexNewRootPid ([int]$restartRes.NewRootPid) `
+                    -CodexAumid $aumid `
+                    -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $true -RestartVerified $true `
+                    -SessionContinuationVerified $false `
+                    -DetectedUnfinishedTaskCount $preRestartTasks.Count `
+                    -DetectedUnfinishedThreadIds $preTaskIdsStr `
+                    -ContinuationStatus 'CONTINUATION_EXEC_FAILED' `
+                    -ResumedTaskCount 0 -LatchActive $false
+            }
+        }
+
+        $contOk = ($null -ne $contRes) -and [bool]$contRes.SessionContinuationVerified
+        $contStatus = if ($null -ne $contRes) { [string]$contRes.Status } else { 'CONTINUATION_UNVERIFIED' }
+        $contCode   = if ($null -ne $contRes) { [string]$contRes.ReasonCode } else { 'CONTINUATION_UNVERIFIED' }
+        $contDetail = if ($null -ne $contRes) { [string]$contRes.Detail } else { 'No continuation result returned.' }
+        $resumedCnt = if ($null -ne $contRes) { [int]$contRes.ResumedCount } else { 0 }
+        $firstReportDetail = ''
+        if ($null -ne $contRes -and $null -ne $contRes.PSObject.Properties['TaskReports'] -and @($contRes.TaskReports).Count -gt 0) {
+            $firstReportDetail = ' [' + [string](@($contRes.TaskReports)[0].Action) + ': ' + [string](@($contRes.TaskReports)[0].Detail) + ']'
+        }
+
+        if ($contOk) {
+            $finalSt = if ($preRestartTasks.Count -gt 0) { 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' } else { 'SWITCH_AND_RESTART_VERIFIED' }
+            return New-PipelineResult -Status $finalSt -ReasonCode 'OK' `
+                -Detail ("Card switch and OpenAI.Codex restart verified. " + $contDetail) `
+                -ActiveCardName ([string]$mapped.ActiveCardName) `
+                -TargetCardName ([string]$mapped.CardName) `
+                -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+                -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+                -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+                -ActiveRemaining $activePct `
+                -CandidateRemaining $mapped.CandidateRemaining `
+                -CandidateReset ([string]$mapped.CandidateReset) `
+                -CandidateMinutes $mapped.CandidateMinutes `
+                -CodexOldRootPid $oldRootPid `
+                -CodexOldTreeCount $oldTreeCount `
+                -CodexNewRootPid ([int]$restartRes.NewRootPid) `
+                -CodexAumid $aumid `
+                -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $true -RestartVerified $true `
+                -SessionContinuationVerified $true `
+                -DetectedUnfinishedTaskCount $preRestartTasks.Count `
+                -DetectedUnfinishedThreadIds $preTaskIdsStr `
+                -ContinuationStatus $contStatus `
+                -ResumedTaskCount $resumedCnt -LatchActive $false
+        }
+
+        return New-PipelineResult -Status 'SWITCH_RESTART_OK_CONTINUATION_UNVERIFIED' -ReasonCode $contCode `
+            -Detail ("Card switch and OpenAI.Codex restart verified, but unfinished task continuation was not verified: " + $contDetail + $firstReportDetail) `
+            -ActiveCardName ([string]$mapped.ActiveCardName) `
+            -TargetCardName ([string]$mapped.CardName) `
+            -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+            -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+            -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+            -ActiveRemaining $activePct `
+            -CandidateRemaining $mapped.CandidateRemaining `
+            -CandidateReset ([string]$mapped.CandidateReset) `
+            -CandidateMinutes $mapped.CandidateMinutes `
+            -CodexOldRootPid $oldRootPid `
+            -CodexOldTreeCount $oldTreeCount `
+            -CodexNewRootPid ([int]$restartRes.NewRootPid) `
+            -CodexAumid $aumid `
+            -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $true -RestartVerified $true `
+            -SessionContinuationVerified $false `
+            -DetectedUnfinishedTaskCount $preRestartTasks.Count `
+            -DetectedUnfinishedThreadIds $preTaskIdsStr `
+            -ContinuationStatus $contStatus `
+            -ResumedTaskCount $resumedCnt -LatchActive $false
+    }
+
+    return New-PipelineResult -Status 'SWITCH_AND_RESTART_VERIFIED' -ReasonCode 'OK' `
+        -Detail 'Card switch verified in CC Switch UI and OpenAI.Codex desktop restarted cleanly with zero protected-process overlap (pass -AutoContinueTasks to resume detected unfinished tasks).' `
+        -ActiveCardName ([string]$mapped.ActiveCardName) `
+        -TargetCardName ([string]$mapped.CardName) `
+        -TargetCardCodePoints ([string]$mapped.CardNameCodePoints) `
+        -ActiveAccountHash ([string]$mapped.ActiveAccountSha256Prefix) `
+        -TargetAccountHash ([string]$mapped.AccountSha256Prefix) `
+        -ActiveRemaining $activePct `
+        -CandidateRemaining $mapped.CandidateRemaining `
+        -CandidateReset ([string]$mapped.CandidateReset) `
+        -CandidateMinutes $mapped.CandidateMinutes `
+        -CodexOldRootPid $oldRootPid `
+        -CodexOldTreeCount $oldTreeCount `
+        -CodexNewRootPid ([int]$restartRes.NewRootPid) `
+        -CodexAumid $aumid `
+        -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $true -RestartVerified $true `
+        -SessionContinuationVerified $false `
+        -DetectedUnfinishedTaskCount $preRestartTasks.Count `
+        -DetectedUnfinishedThreadIds $preTaskIdsStr `
+        -ContinuationStatus 'DETECT_ONLY' `
+        -ResumedTaskCount 0 -LatchActive $false
+}
+
+$continuationScriptPath = Join-Path $PSScriptRoot 'cc-codex-task-continuation.ps1'
+$taskLib = New-Module -ArgumentList $continuationScriptPath -ScriptBlock {
+    param($source)
+    . $source -LoadFunctionsOnly
+    Export-ModuleMember -Function Test-CcExecContext,Find-InterruptedCodexDesktopTasks,Invoke-CodexTaskContinuationCore,Invoke-LiveCodexResumeExecutor,Get-CodexRolloutLifecycleState
+}
+Import-Module $taskLib -Scope Local -DisableNameChecking
+if ($LoadFunctionsOnly) { return }
+
+# ==============================================================================
+# Live Execution Wiring (reuses verified tests\ windowfix scripts)
+# ==============================================================================
+
+if ([string]::IsNullOrWhiteSpace($LatchFilePath)) {
+    $LatchFilePath = Join-Path $PSScriptRoot 'cc-codex-auto-switch.latch.json'
+}
+
+if ($ClearLatch) {
+    Clear-CcInactiveLatch $LatchFilePath
+    Write-Output "LATCH_CLEARED path=$LatchFilePath"
+    exit 0
+}
+
+# Capture caller parameters before dot-sourcing helper scripts (prevents param-name shadowing!)
+$resolvedCandidateScriptPath = if ([string]::IsNullOrWhiteSpace($CandidateScriptPath)) {
+    Join-Path $PSScriptRoot 'cc-candidate-refresh-windowfix.readonly.ps1'
+} else {
+    $CandidateScriptPath
+}
+$resolvedSwitchProbePath = if ([string]::IsNullOrWhiteSpace($SwitchProbeScriptPath)) {
+    Join-Path $PSScriptRoot 'cc-codex-card-switch-windowfix.probe.ps1'
+} else {
+    $SwitchProbeScriptPath
+}
+$mapperScriptPath = Join-Path $PSScriptRoot 'cc-codex-candidate-card-map.readonly.ps1'
+
+foreach ($reqPath in @($resolvedCandidateScriptPath, $resolvedSwitchProbePath, $mapperScriptPath, $continuationScriptPath)) {
+    if (-not (Test-Path -LiteralPath $reqPath)) {
+        New-PipelineResult -Status 'FAILED' -ReasonCode 'DEPENDENCY_NOT_FOUND' -Detail "Required helper script not found: $reqPath"
+        exit 1
+    }
+}
+
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+if (-not ('CcAutoChain.Win32' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace CcAutoChain
+{
+    public sealed class TopWindowInfo
+    {
+        public long Hwnd;
+        public int ProcessId;
+        public string ClassName;
+        public string Title;
+        public bool IsVisible;
+        public bool IsIconic;
+    }
+
+    public static class Win32
+    {
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        public static List<TopWindowInfo> GetTopWindowsForPid(int targetPid)
+        {
+            var results = new List<TopWindowInfo>();
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                uint pid = 0;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if ((int)pid != targetPid) return true;
+                var cls = new StringBuilder(256); GetClassName(hWnd, cls, cls.Capacity);
+                var ttl = new StringBuilder(256); GetWindowText(hWnd, ttl, ttl.Capacity);
+                results.Add(new TopWindowInfo
+                {
+                    Hwnd = hWnd.ToInt64(),
+                    ProcessId = (int)pid,
+                    ClassName = cls.ToString(),
+                    Title = ttl.ToString(),
+                    IsVisible = IsWindowVisible(hWnd),
+                    IsIconic = IsIconic(hWnd)
+                });
+                return true;
+            }, IntPtr.Zero);
+            return results;
+        }
+
+        public static bool RestoreWindow(long hwnd)
+        {
+            return ShowWindow(new IntPtr(hwnd), 9); // SW_RESTORE
+        }
+    }
+}
+'@
+}
+
+function Get-LiveTauriWindowOptionalRestore {
+    param([switch]$AllowRestore)
+
+    $procs = @(Get-Process -Name 'cc-switch' -ErrorAction SilentlyContinue)
+    $pids  = [int[]]@($procs | ForEach-Object { [int]$_.Id })
+    $wins  = if ($pids.Length -eq 1) { [CcAutoChain.Win32]::GetTopWindowsForPid($pids[0]).ToArray() } else { @() }
+
+    if ($AllowRestore -and $pids.Length -eq 1) {
+        $tauri = @($wins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+        if ($tauri.Count -eq 1 -and $tauri[0].Hwnd -ne 0 -and $tauri[0].IsVisible -and [bool]$tauri[0].IsIconic) {
+            [void][CcAutoChain.Win32]::RestoreWindow([long]$tauri[0].Hwnd)
+            Start-Sleep -Milliseconds 800
+            $wins = [CcAutoChain.Win32]::GetTopWindowsForPid($pids[0]).ToArray()
+        }
+    }
+    return Select-UniqueCcSwitchTauriWindow -CcSwitchPids $pids -TopWindows $wins
+}
+
+function Read-LiveCardSummaryByName {
+    param([Parameter(Mandatory = $true)][long]$Hwnd)
+
+    $root   = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    $scope  = [System.Windows.Automation.TreeScope]::Descendants
+    $cond   = [System.Windows.Automation.Condition]::TrueCondition
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $btnT   = [System.Windows.Automation.ControlType]::Button
+    $txtT   = [System.Windows.Automation.ControlType]::Text
+    $grpT   = [System.Windows.Automation.ControlType]::Group
+
+    $editPrefix  = (-join @([char]0x7F16, [char]0x8F91)) + ' '
+    $switchWord  = -join @([char]0x5207, [char]0x6362)
+    $activeWord  = -join @([char]0x4F7F, [char]0x7528, [char]0x4E2D)
+    $saveWord    = -join @([char]0x4FDD, [char]0x5B58)
+    $cancelWord  = -join @([char]0x53D6, [char]0x6D88)
+    $loginWord   = -join @([char]0x767B, [char]0x5F55, [char]0x65B9, [char]0x5F0F)
+    $refreshWord = -join @([char]0x5237, [char]0x65B0)
+
+    $all = @($root.FindAll($scope, $cond))
+    $markers = [pscustomobject]@{
+        CodexSelected = @($all | Where-Object {
+            $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+            $_.Current.Name -ceq 'Codex' -and !$_.Current.IsOffscreen -and
+            [string]$_.Current.ClassName -like '*bg-selected*'
+        }).Count -eq 1
+        TotalDescendants        = $all.Count
+        CodexNavButtonCount     = @($all | Where-Object { $_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq 'Codex' }).Count
+        ChatGPTGroupCount       = @($all | Where-Object { $_.Current.ControlType -eq $grpT -and $_.Current.Name -ceq 'ChatGPT' }).Count
+        RefreshQuotaButtonCount = @($all | Where-Object { $_.Current.ControlType -eq $btnT -and ([string]$_.Current.Name).StartsWith($refreshWord, [System.StringComparison]::Ordinal) }).Count
+        ActiveTextCount         = @($all | Where-Object { $_.Current.ControlType -eq $txtT -and $_.Current.Name -ceq $activeWord }).Count
+        EditButtonCount         = @($all | Where-Object { $_.Current.ControlType -eq $btnT -and ([string]$_.Current.Name).StartsWith($editPrefix, [System.StringComparison]::Ordinal) }).Count
+        SaveButtonCount         = @($all | Where-Object { $_.Current.ControlType -eq $btnT -and ([string]$_.Current.Name).StartsWith($saveWord, [System.StringComparison]::Ordinal) }).Count
+        CancelButtonCount       = @($all | Where-Object { $_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq $cancelWord }).Count
+        LoginMethodCount        = @($all | Where-Object { $_.Current.Name -ceq $loginWord }).Count
+    }
+    Assert-CodexCardPage -PageMarkers $markers
+
+    $edits = @($all | Where-Object { $_.Current.ControlType -eq $btnT -and ([string]$_.Current.Name).StartsWith($editPrefix, [System.StringComparison]::Ordinal) })
+    $byName = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::Ordinal)
+    $activeCard = $null
+
+    foreach ($e in $edits) {
+        $cn = $e.Current.Name.Substring($editPrefix.Length)
+        $row = $walker.GetParent($e)
+        if ($null -eq $row -or $row.Current.ControlType -ne $grpT) {
+            throw 'Card row parent is not a Group.'
+        }
+        $rn  = @($row.FindAll($scope, $cond))
+        $act = @($rn | Where-Object { $_.Current.ControlType -eq $txtT -and $_.Current.Name -ceq $activeWord }).Count
+        $sws = @($rn | Where-Object { $_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq $switchWord })
+        $at  = @($rn | Where-Object { $_.Current.ControlType -eq $txtT -and ([string]$_.Current.Name).Contains('@') })
+        $hash = ''
+        $normAcct = ''
+        if ($at.Count -eq 1) {
+            $norm = ConvertTo-NormalizedFullAccount -RawAccount ([string]$at[0].Current.Name)
+            if ($null -ne $norm) {
+                $normAcct = $norm
+                $hash = Get-AccountSha256Prefix -NormalizedAccount $norm
+            }
+        }
+        $gTitle = @($all | Where-Object { $_.Current.ControlType -eq $txtT -and $_.Current.Name -ceq $cn }).Count
+        $swOff  = if ($sws.Count -eq 1) { [bool]$sws[0].Current.IsOffscreen } else { $true }
+        $swEn   = if ($sws.Count -eq 1) { [bool]$sws[0].Current.IsEnabled } else { $false }
+
+        $entry = [pscustomobject]@{
+            CardName         = $cn
+            ActiveCount      = $act
+            SwitchCount      = $sws.Count
+            SwitchIsOffscreen = $swOff
+            SwitchIsEnabled  = $swEn
+            GlobalTitleCount = $gTitle
+            AccountHash      = $hash
+            AccountNorm      = $normAcct
+            RowElement       = $row
+        }
+        if ($byName.ContainsKey($cn)) { throw 'DUPLICATE_CARD_NAME' }
+        $byName[$cn] = $entry
+        if ($act -eq 1) { $activeCard = $entry }
+    }
+
+    return [pscustomobject]@{
+        ActiveTotal = $markers.ActiveTextCount
+        ActiveCard  = $activeCard
+        ByName      = $byName
+    }
+}
+
+function Ensure-OnCodexCardPage {
+    param([Parameter(Mandatory = $true)][long]$Hwnd)
+
+    $root  = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    $scope = [System.Windows.Automation.TreeScope]::Descendants
+    $cond  = [System.Windows.Automation.Condition]::TrueCondition
+    $btnT  = [System.Windows.Automation.ControlType]::Button
+    $txtT  = [System.Windows.Automation.ControlType]::Text
+
+    $saveWord   = -join @([char]0x4FDD, [char]0x5B58)
+    $cancelWord = -join @([char]0x53D6, [char]0x6D88)
+
+    function Test-IsCodexTabSelected {
+        param($RootEl)
+        $els = @($RootEl.FindAll($scope, $cond))
+        $codexNavSelected = @($els | Where-Object {
+            $_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq 'Codex' -and ([string]$_.Current.ClassName -like '*bg-selected*')
+        }).Count -ge 1
+        return $codexNavSelected
+    }
+
+    if (Test-IsCodexTabSelected -RootEl $root) {
+        try {
+            [void](Read-LiveCardSummaryByName -Hwnd $Hwnd)
+            return
+        } catch {}
+    }
+
+    # Only navigate via Codex button if NO real edit dialog is open
+    # (Note: Auth Center itself has an offscreen login-method ComboBox, so check visible Save/Cancel buttons)
+    $all = @($root.FindAll($scope, $cond))
+    $editOpen = @($all | Where-Object {
+        (-not [bool]$_.Current.IsOffscreen) -and (
+            ($_.Current.ControlType -eq $btnT -and ([string]$_.Current.Name).StartsWith($saveWord, [System.StringComparison]::Ordinal)) -or
+            ($_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq $cancelWord)
+        )
+    }).Count
+    if ($editOpen -gt 0) {
+        throw 'An edit dialog/form is open; close it before running.'
+    }
+    $codexBtns = @($all | Where-Object { $_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq 'Codex' })
+    if ($codexBtns.Count -ne 1 -or $codexBtns[0].Current.IsOffscreen -or !$codexBtns[0].Current.IsEnabled) {
+        throw "Cannot uniquely locate Codex navigation button (count=$($codexBtns.Count))."
+    }
+    $codexBtns[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    for ($i = 0; $i -lt 25; $i++) {
+        Start-Sleep -Milliseconds 200
+        if (Test-IsCodexTabSelected -RootEl $root) {
+            try {
+                [void](Read-LiveCardSummaryByName -Hwnd $Hwnd)
+                return
+            } catch { continue }
+        }
+    }
+    throw 'Timed out waiting for Codex card list page.'
+}
+
+function Get-OpenAICodexPackageInfo {
+    $pkgs = @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue)
+    if ($pkgs.Count -ne 1) {
+        throw "CODEX_PACKAGE_UNAVAILABLE:Expected exactly one OpenAI.Codex AppX package (found $($pkgs.Count))."
+    }
+    $pkg = $pkgs[0]
+    $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+    if (-not (Test-Path -LiteralPath $manifest)) {
+        throw 'CODEX_PACKAGE_UNAVAILABLE:OpenAI.Codex AppxManifest.xml not found.'
+    }
+    [xml]$xml = Get-Content -LiteralPath $manifest -Raw
+    $appEntry = @($xml.Package.Applications.Application | Where-Object { $_.Id -ceq 'App' })
+    if ($appEntry.Count -ne 1) {
+        throw 'CODEX_PACKAGE_UNAVAILABLE:Cannot uniquely resolve App entry in OpenAI.Codex manifest.'
+    }
+    return [pscustomobject]@{
+        InstallLocation = [string]$pkg.InstallLocation
+        Aumid           = "$($pkg.PackageFamilyName)!$($appEntry[0].Id)"
+    }
+}
+
+# Acquire cross-process single-instance mutex (fail closed if another instance is running)
+$mutex = [Threading.Mutex]::new($false,(Get-CcMutexName 'Pipeline'))
+$acquired = $false
+try {
+    try {
+        $acquired = $mutex.WaitOne(0, $false)
+    } catch [System.Threading.AbandonedMutexException] {
+        $acquired = $true
+    }
+    if (-not $acquired) {
+        $res = New-PipelineResult -Status 'BLOCKED' -ReasonCode 'CONCURRENT_RUN_BLOCKED' -Detail 'Another cc-codex-auto-switch-and-restart instance is currently running.'
+        $res
+        exit 1
+    }
+
+    $clockProvider = { (Get-Date).ToUniversalTime() }
+
+    $activeQuotaProvider = {
+        $win = Get-LiveTauriWindowOptionalRestore -AllowRestore:$RestoreWindowIfMinimized
+        Ensure-OnCodexCardPage -Hwnd $win.Hwnd
+        $summary = Read-LiveCardSummaryByName -Hwnd $win.Hwnd
+        if ($null -eq $summary.ActiveCard -or [string]::IsNullOrWhiteSpace($summary.ActiveCard.AccountHash)) {
+            throw 'Active Codex card does not expose a unique bound full account.'
+        }
+
+        $scope = [System.Windows.Automation.TreeScope]::Descendants
+        $cond  = [System.Windows.Automation.Condition]::TrueCondition
+        $btnT  = [System.Windows.Automation.ControlType]::Button
+        $invokePat = [System.Windows.Automation.InvokePattern]::Pattern
+        $hoursWord     = -join @([char]0x5C0F, [char]0x65F6)
+        $exhaustedWord = -join @([char]0x5DF2, [char]0x7528, [char]0x5B8C)
+        $remainWord    = -join @([char]0x5269, [char]0x4F59)
+        $quotaBtnPat   = '5\s*' + [regex]::Escape($hoursWord) + '(?:' + [regex]::Escape($remainWord) + '\s*\d+%|' + [regex]::Escape($exhaustedWord) + ')'
+
+        $findActiveQuotaBtn = {
+            $sNow = Read-LiveCardSummaryByName -Hwnd $win.Hwnd
+            if ($sNow.ActiveCard.CardName -cne $summary.ActiveCard.CardName -or $sNow.ActiveCard.AccountHash -cne $summary.ActiveCard.AccountHash) { throw 'QUOTA_IDENTITY_CHANGED' }
+            $qBtns = @($sNow.ActiveCard.RowElement.FindAll($scope, $cond) | Where-Object {
+                $_.Current.ControlType -eq $btnT -and ([string]$_.Current.Name) -match $quotaBtnPat
+            })
+            if ($qBtns.Count -ne 1) { throw "Cannot uniquely identify active card five-hour quota button (count=$($qBtns.Count))." }
+            return $qBtns[0]
+        }
+
+        $qBtn = & $findActiveQuotaBtn
+        for ($j = 0; $j -lt 30 -and (-not $qBtn.Current.IsEnabled); $j++) {
+            Start-Sleep -Seconds 1
+            $qBtn = & $findActiveQuotaBtn
+        }
+        if (-not $qBtn.Current.IsEnabled) {
+            throw 'Active card five-hour quota button remained disabled (already refreshing).'
+        }
+
+        $qBtn.GetCurrentPattern($invokePat).Invoke()
+        $busy = $false
+        $done = $false
+        $deadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 50
+            $isEn = $true
+            try {
+                $isEn = [bool]$qBtn.Current.IsEnabled
+            } catch {
+                $qBtn = & $findActiveQuotaBtn
+                $isEn = [bool]$qBtn.Current.IsEnabled
+            }
+            if (-not $isEn) { $busy = $true }
+            if ($busy -and $isEn) { $done = $true; break }
+        }
+        if (-not $done) {
+            throw 'Could not observe active quota refresh start and complete; refusing cached value.'
+        }
+
+        $qBtn = & $findActiveQuotaBtn
+        $pct = Parse-FiveHourQuotaPercent -Label ([string]$qBtn.Current.Name)
+        return [pscustomobject]@{
+            WindowHwnd                = $win.Hwnd
+            WindowProcessId           = $win.ProcessId
+            ActiveCardName            = $summary.ActiveCard.CardName
+            ActiveAccountSha256Prefix = $summary.ActiveCard.AccountHash
+            FiveHourRemaining         = $pct
+            FreshRefreshVerified      = $true
+        }
+    }
+
+    $candidateMapProvider = {
+        param($activeInfo)
+        # Call in-process via & using explicit $resolvedCandidateScriptPath (never shadowed by dot-sourcing)
+        $res = & $mapperScriptPath -RunCandidateRefresh -CandidateScriptPath $resolvedCandidateScriptPath -RequireTargetVisible -MinimumRemaining ($QuotaThresholdPercent + [int]($QuotaThresholdOperator -ceq 'LessThanOrEqual'))
+        return $res
+    }
+
+    $codexTreeProvider = {
+        $pkgInfo = Get-OpenAICodexPackageInfo
+        $allProcs = @(Get-CimInstance Win32_Process)
+        return Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid
+    }
+
+    $confirmProvider = {
+        param($proposal)
+        Write-Host '================ CONFIRM BOUND-CARD SWITCH ================' -ForegroundColor Yellow
+        Write-Host ("Current active card : {0} (5h remaining: {1}%)" -f $proposal.ActiveCardName, $proposal.ActiveFiveHourRemaining)
+        Write-Host ("Target bound card   : {0}" -f $proposal.TargetCardName)
+        Write-Host ("Target code points  : {0}" -f $proposal.TargetCardCodePoints)
+        Write-Host ("Candidate quota     : {0}% | Reset: {1}" -f $proposal.CandidateRemaining, $proposal.CandidateReset)
+        if ($proposal.WillRestartCodexDesktop) {
+            Write-Host ("Post-switch restart : OpenAI.Codex desktop ONLY (root PID={0}, tree={1} procs, AUMID={2})" -f $proposal.CodexOldRootPid, $proposal.CodexOldTreeCount, $proposal.CodexAumid)
+            Write-Host 'NOTICE              : Automated previous-task continuation is NOT yet verified.' -ForegroundColor Yellow
+        } else {
+            Write-Host 'Post-switch restart : None (skipped or desktop not running)'
+        }
+        Write-Host ("Confirm within {0}s by typing YES (anything else cancels):" -f [int]($proposal.ExpiresAtUtc - $proposal.ProposedAtUtc).TotalSeconds)
+        $ans = Read-Host 'Confirm (YES/NO)'
+        return [pscustomobject]@{ Approved = ($ans -ceq 'YES') }
+    }
+
+    $preSwitchVerifyProvider = {
+        param($mapped)
+        $win = Get-LiveTauriWindowOptionalRestore
+        $sum = Read-LiveCardSummaryByName -Hwnd $win.Hwnd
+        if ($win.Hwnd -ne $mapped.WindowHwnd -or $win.ProcessId -ne $mapped.WindowProcessId) { throw 'WINDOW_CHANGED' }
+        if ($sum.ActiveTotal -ne 1 -or $null -eq $sum.ActiveCard) {
+            return [pscustomobject]@{ StillValid = $false; Detail = 'Active card marker is no longer uniquely 1.' }
+        }
+        if ($sum.ActiveCard.CardName -cne [string]$mapped.ActiveCardName -or
+            $sum.ActiveCard.AccountHash -cne [string]$mapped.ActiveAccountSha256Prefix) {
+            return [pscustomobject]@{ StillValid = $false; Detail = 'Active card or bound account changed before switch.' }
+        }
+        if (-not $sum.ByName.ContainsKey([string]$mapped.CardName)) {
+            return [pscustomobject]@{ StillValid = $false; Detail = 'Target card disappeared before switch.' }
+        }
+        $t = $sum.ByName[[string]$mapped.CardName]
+        if ($t.ActiveCount -ne 0 -or $t.SwitchCount -ne 1 -or $t.SwitchIsOffscreen -or (-not $t.SwitchIsEnabled) -or
+            $t.AccountHash -cne [string]$mapped.AccountSha256Prefix) {
+            return [pscustomobject]@{ StillValid = $false; Detail = 'Target card state, visibility, or binding changed before switch.' }
+        }
+        return [pscustomobject]@{ StillValid = $true; Detail = 'Pre-switch snapshot matches.' }
+    }
+
+    $switchInvokeProvider = {
+        param($mapped)
+        $out = @(& $resolvedSwitchProbePath -CardName ([string]$mapped.CardName) -ExpectedBinding $mapped -Apply)
+        $ok = ($out.Count -eq 2 -and $out[1] -ceq 'INVOKED: inspect CC Switch state; restart not performed.')
+        return [pscustomobject]@{ InvokedOk=$ok; Detail='Probe completed.' }
+    }
+
+    $postSwitchVerifyProvider = {
+        param($mapped)
+        $win = Get-LiveTauriWindowOptionalRestore
+        if ($win.Hwnd -ne $mapped.WindowHwnd -or $win.ProcessId -ne $mapped.WindowProcessId) { throw 'WINDOW_CHANGED' }
+        for ($i = 0; $i -lt 12; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+                $sum = Read-LiveCardSummaryByName -Hwnd $win.Hwnd
+                if (-not $sum.ByName.ContainsKey([string]$mapped.CardName) -or
+                    (-not $sum.ByName.ContainsKey([string]$mapped.ActiveCardName))) {
+                    continue
+                }
+                $newC = $sum.ByName[[string]$mapped.CardName]
+                $oldC = $sum.ByName[[string]$mapped.ActiveCardName]
+                if ($sum.ActiveTotal -eq 1 -and
+                    $newC.ActiveCount -eq 1 -and $newC.SwitchCount -eq 0 -and $newC.AccountHash -ceq [string]$mapped.AccountSha256Prefix -and
+                    $oldC.ActiveCount -eq 0 -and $oldC.SwitchCount -eq 1 -and $oldC.AccountHash -ceq [string]$mapped.ActiveAccountSha256Prefix) {
+                    return [pscustomobject]@{ Verified = $true; Detail = 'Target card uniquely active and old card inactive in CC Switch UI.' }
+                }
+            } catch {
+                continue
+            }
+        }
+        return [pscustomobject]@{ Verified = $false; Detail = 'Timed out waiting for CC Switch UI to reflect target card as uniquely active.' }
+    }
+
+    $codexRestartProvider = {
+        param($initialTree, $preTasksForEarlyResume, $earlyResumeCallback)
+        # Re-resolve fresh process tree right before stopping
+        $pkgInfo  = Get-OpenAICodexPackageInfo
+        $allProcs = @(Get-CimInstance Win32_Process)
+        $liveTree = Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid
+        Assert-CcOriginalDesktop $initialTree $liveTree
+        $rootPid = [int]$liveTree.RootPid
+        $treePids = @($liveTree.TreePids)
+        $protPids = @($liveTree.ProtectedPids)
+        $curSessId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        $createdMap = if ($liveTree.PSObject.Properties['TreeCreatedUtcMap'] -and $null -ne $liveTree.TreeCreatedUtcMap) { $liveTree.TreeCreatedUtcMap } else { @{} }
+
+        $rootProc = Get-Process -Id $rootPid -ErrorAction Stop
+        try {
+            # Pin the root process handle and verify exact identity (path, creation time, session) before closing.
+            [void]$rootProc.Handle
+            $rootOk = (Test-CcPinnedDesktopProcessIdentity `
+                -ProcessId $rootProc.Id `
+                -ProcessPath $rootProc.Path `
+                -ProcessSessionId $rootProc.SessionId `
+                -ProcessStartTimeUtc $rootProc.StartTime.ToUniversalTime() `
+                -ExpectedInstallLocation $pkgInfo.InstallLocation `
+                -ExpectedSessionId $curSessId `
+                -ExpectedCreatedUtc $liveTree.CreatedUtc `
+                -ProtectedPids $protPids) -and ($rootProc.Path -ieq $liveTree.ExpectedExe)
+            if (-not $rootOk -or $rootProc.HasExited) { throw 'DESKTOP_IDENTITY_CHANGED' }
+
+            # Step 10A-1: Graceful close attempt first (wait 3s)
+            [void]$rootProc.CloseMainWindow()
+            if (-not $rootProc.WaitForExit(3000)) {
+                # Step 10A-2: Electron OpenAI.Codex on Windows does not exit on WM_CLOSE;
+                # terminate ONLY the already-pinned, identity-verified root handle and verified Desktop tree children.
+                if (-not $rootProc.HasExited) {
+                    $rootProc.Kill()
+                    [void]$rootProc.WaitForExit(4000)
+                }
+            }
+        } finally { $rootProc.Dispose() }
+
+        # Stop any remaining pinned, identity-verified child processes of the original Desktop tree (zero blind kills)
+        foreach ($tp in $treePids) {
+            if ($tp -eq $rootPid) { continue }
+            if ($protPids -contains $tp) { continue }
+            $childProc = Get-Process -Id $tp -ErrorAction SilentlyContinue
+            if ($null -eq $childProc) { continue }
+            try {
+                [void]$childProc.Handle
+                if ($childProc.HasExited) { continue }
+                $expChildUtc = if ($createdMap.ContainsKey($tp)) { $createdMap[$tp] } else { $null }
+                $childOk = Test-CcPinnedDesktopProcessIdentity `
+                    -ProcessId $childProc.Id `
+                    -ProcessPath $childProc.Path `
+                    -ProcessSessionId $childProc.SessionId `
+                    -ProcessStartTimeUtc $childProc.StartTime.ToUniversalTime() `
+                    -ExpectedInstallLocation $pkgInfo.InstallLocation `
+                    -ExpectedSessionId $curSessId `
+                    -ExpectedCreatedUtc $expChildUtc `
+                    -ProtectedPids $protPids
+                if (-not $childOk) { throw 'DESKTOP_CHILD_IDENTITY_MISMATCH' }
+                $childProc.Kill()
+            } catch {
+                if ($_.Exception.Message -ceq 'DESKTOP_CHILD_IDENTITY_MISMATCH') { throw }
+            } finally { $childProc.Dispose() }
+        }
+
+        $deadline = [datetime]::UtcNow.AddSeconds(10)
+        do {
+            $alive = @($treePids | Where-Object {
+                $pChk = Get-Process -Id $_ -ErrorAction SilentlyContinue
+                if ($null -eq $pChk) { return $false }
+                try {
+                    $expU = if ($createdMap.ContainsKey($_)) { $createdMap[$_] } else { $null }
+                    return (Test-CcPinnedDesktopProcessIdentity `
+                        -ProcessId $pChk.Id -ProcessPath $pChk.Path -ProcessSessionId $pChk.SessionId `
+                        -ProcessStartTimeUtc $pChk.StartTime.ToUniversalTime() `
+                        -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedSessionId $curSessId `
+                        -ExpectedCreatedUtc $expU -ProtectedPids $protPids)
+                } catch { return $false } finally { $pChk.Dispose() }
+            })
+            if (!$alive.Count) { break }
+            Start-Sleep -Milliseconds 300
+        } while ([datetime]::UtcNow -lt $deadline)
+        if ($alive.Count) { throw 'LOCKED_RESTART_SURVIVORS' }
+        $remaining = @(Get-CimInstance Win32_Process)
+        if (@($remaining | Where-Object {
+            $_.ExecutablePath -ieq $liveTree.ExpectedExe -or
+            ($treePids -contains [int]$_.ParentProcessId -and $protPids -notcontains [int]$_.ProcessId)
+        }).Count) { throw 'DESKTOP_INSTANCE_OR_CHILD_REMAINS' }
+        $earlyContRes = $null
+        if ($null -ne $earlyResumeCallback -and @($preTasksForEarlyResume).Count -gt 0) {
+            if (@($remaining | Where-Object { $_.Name -ieq 'codex.exe' -and
+                (!$_.CommandLine -or $_.CommandLine -match '\bexec\b.*\bresume\b') }).Count) { throw 'POSSIBLE_EXTERNAL_WRITER' }
+            $earlyContRes = & $earlyResumeCallback $preTasksForEarlyResume ([datetime]::UtcNow)
+            if ($null -eq $earlyContRes -or !$earlyContRes.SessionContinuationVerified) { throw 'EXEC_COMPLETION_UNVERIFIED' }
+        }
+
+        # Step 10C: Relaunch OpenAI.Codex Desktop cleanly
+        # Deep links are navigation hints only. The UI sender must independently prove thread identity.
+        $launchedViaDeepLink = $false
+        if ($AutoContinueTasks -and $ContinuationMode -ceq 'DesktopUiResume' -and @($preTasksForEarlyResume).Count -eq 1) {
+            $firstTid = [string](@($preTasksForEarlyResume)[0].ThreadId)
+            $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\chatgpt-desktop.exe'
+            if ($firstTid -cmatch '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' -and (Test-Path -LiteralPath $aliasPath -PathType Leaf)) {
+                Start-Process -FilePath $aliasPath -ArgumentList @('--single-argument', ("codex://threads/" + $firstTid))
+                $launchedViaDeepLink = $true
+            }
+        }
+        if (-not $launchedViaDeepLink) {
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList ("shell:AppsFolder\" + $liveTree.Aumid)
+        }
+
+        $newRootPid = 0
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 500
+            $cands = @(Get-CimInstance Win32_Process | Where-Object {
+                [string]$_.ExecutablePath -ieq $liveTree.ExpectedExe -and
+                [int]$_.ProcessId -ne $rootPid -and
+                ([string]$_.CommandLine -notmatch '--type=')
+            })
+            if ($cands.Count -eq 1) {
+                $candPid = [int]$cands[0].ProcessId
+                $wins = [CcAutoChain.Win32]::GetTopWindowsForPid($candPid).ToArray()
+                $visMain = @($wins | Where-Object { [bool]$_.IsVisible -and $_.ClassName -ceq 'Chrome_WidgetWin_1' })
+                if ($visMain.Count -eq 1) {
+                    $newRootPid = $candPid
+                    break
+                }
+            }
+        }
+
+        if ($newRootPid -le 0) {
+            return [pscustomobject]@{ RestartVerified = $false; NewRootPid = 0; ReasonCode = 'LOCKED_RESTART_RELAUNCH_FAILED'; Detail = 'Relaunched OpenAI.Codex desktop window was not observed within 15 seconds.'; EarlyContinuationResult = $earlyContRes }
+        }
+
+        # Brief settle and verify protected PIDs survived
+        Start-Sleep -Seconds 2
+        $goneProt = @($protPids | Where-Object { $null -eq (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
+        if ($goneProt.Count -gt 0) {
+            return [pscustomobject]@{ RestartVerified = $false; NewRootPid = $newRootPid; ReasonCode = 'LOCKED_PROTECTED_PROCESS_LOST'; Detail = "Unexpectedly lost protected PIDs during restart ($($goneProt -join ','))."; EarlyContinuationResult = $earlyContRes }
+        }
+        $newProcesses = @(Get-CimInstance Win32_Process)
+        $newTree = Resolve-CodexDesktopTargetTree $newProcesses $pkgInfo.InstallLocation $pkgInfo.Aumid
+        $serverPath = Join-Path $pkgInfo.InstallLocation 'app\resources\codex.exe'
+        $servers = @($newProcesses | Where-Object {
+            $newTree.TreePids -contains [int]$_.ProcessId -and $_.ExecutablePath -ieq $serverPath -and
+            [string]$_.CommandLine -match '\bapp-server\b'
+        })
+        if ($newTree.RootPid -ne $newRootPid -or $servers.Count -ne 1 -or $newTree.CreatedUtc -le $liveTree.CreatedUtc) { throw 'DESKTOP_SERVER_UNVERIFIED' }
+        return [pscustomobject]@{ RestartVerified = $true; NewRootPid = $newRootPid; ReasonCode = 'OK'; Detail = "Relaunched OpenAI.Codex desktop cleanly (new root PID=$newRootPid)."; EarlyContinuationResult = $earlyContRes }
+    }
+
+    $sessionsRootPath = Join-Path (Join-Path $env:USERPROFILE '.codex') 'sessions'
+
+    $preRestartTaskProvider = {
+        $scan = Find-InterruptedCodexDesktopTasks `
+            -SessionsRoot $sessionsRootPath `
+            -LookbackMinutes $TaskLookbackMinutes `
+            -IncludeAbortedTasks:$IncludeAbortedTasks
+        if ($scan.Status -cne 'OK') { throw 'INCOMPLETE_TASK_SCAN' }
+        if ($AutoContinueTasks -and $ContinuationMode -ceq 'ExecResume') {
+            foreach ($taskCandidate in $scan.UnfinishedTasks) {
+                if (!(Test-CcExecContext $taskCandidate)) { throw 'UNVERIFIED_CONTEXT' }
+            }
+        }
+        return $scan
+    }
+
+    $liveExecFn = Get-Command Invoke-LiveCodexResumeExecutor -CommandType Function
+    $liveStateFn = Get-Command Get-CodexRolloutLifecycleState -CommandType Function
+    $waitTaskFlg = [bool]$WaitForTaskCompletion
+    $restoreFlg  = [bool]$RestoreWindowIfMinimized
+
+    $taskContinuationProvider = {
+        param($tasks, $restartDoneUtc)
+        $rdUtc   = $restartDoneUtc
+        $fnExec  = $liveExecFn
+        $fnState = $liveStateFn
+        $wtFlg   = $waitTaskFlg
+        $rsFlg   = $restoreFlg
+        return Invoke-CodexTaskContinuationCore `
+            -PreRestartTasks $tasks `
+            -RestartCompletedAtUtc $rdUtc `
+            -ResumeTasks:$AutoContinueTasks `
+            -ContinuationMode $ContinuationMode `
+            -AllowMultipleTasks:$AllowMultipleTasks `
+            -ContinuationPrompt $ContinuationPrompt `
+            -ReceiptRoot (Join-Path $PSScriptRoot '.cc-turn-receipts') `
+            -RolloutStateProvider ({ param($p) & $fnState -FilePath $p }.GetNewClosure()) `
+            -ResumeExecutor ({
+                param($t, $m, $pr)
+                & $fnExec -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $rdUtc -WaitForCompletion:$wtFlg -RestoreWindowIfMinimized:$rsFlg
+            }.GetNewClosure())
+    }
+
+    $finalResult = Invoke-AutoSwitchAndRestartCore `
+        -Apply:$Apply `
+        -UnattendedAutoSwitch:$UnattendedAutoSwitch `
+        -ForceCheck:$ForceCheck `
+        -QuotaThresholdPercent $QuotaThresholdPercent `
+        -QuotaThresholdOperator $QuotaThresholdOperator `
+        -TriggerEventKey $TriggerEventKey `
+        -AllowMultipleTasks:$AllowMultipleTasks `
+        -WatcherCooldownSeconds $WatcherCooldownSeconds `
+        -BypassQuotaGateOnRecentUsageLimit:$BypassQuotaGateOnRecentUsageLimit `
+        -SkipRestart:$SkipRestart `
+        -AutoContinueTasks:$AutoContinueTasks `
+        -ContinuationMode $ContinuationMode `
+        -ConfirmTargetCard $ConfirmTargetCard `
+        -ConfirmTimeoutSec $ConfirmTimeoutSec `
+        -MaxPreSwitchAgeSec $MaxPreSwitchAgeSec `
+        -LatchFilePath $LatchFilePath `
+        -ClockProvider $clockProvider `
+        -ActiveQuotaProvider $activeQuotaProvider `
+        -CandidateMapProvider $candidateMapProvider `
+        -CodexTreeProvider $codexTreeProvider `
+        -ConfirmProvider $confirmProvider `
+        -PreSwitchVerifyProvider $preSwitchVerifyProvider `
+        -SwitchInvokeProvider $switchInvokeProvider `
+        -PostSwitchVerifyProvider $postSwitchVerifyProvider `
+        -CodexRestartProvider $codexRestartProvider `
+        -PreRestartTaskProvider $preRestartTaskProvider `
+        -TaskContinuationProvider $taskContinuationProvider
+
+    $finalResult
+    if ($finalResult.Status -in @('NO_SWITCH_NEEDED', 'DRY_RUN_READY', 'SWITCH_AND_RESTART_VERIFIED', 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED', 'SWITCH_VERIFIED_NO_RESTART', 'SWITCH_VERIFIED_DESKTOP_NOT_RUNNING')) {
+        exit 0
+    }
+    exit 1
+} finally {
+    if ($acquired) {
+        try { $mutex.ReleaseMutex() } catch {}
+    }
+    $mutex.Dispose()
+}
