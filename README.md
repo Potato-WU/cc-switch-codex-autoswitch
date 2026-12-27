@@ -27,6 +27,14 @@
 
 ## 全链路架构与运行流程图
 
+### 一图看懂（通俗版总览）
+
+![一图看懂 Codex 自动切号与续接任务流程](docs/workflow-overview.png)
+
+> 无损矢量源文件：[docs/workflow-overview.svg](docs/workflow-overview.svg)（适合给同事、朋友快速讲清楚整体怎么跑）。
+
+### 工程详版（技术架构与状态机）
+
 ![CC Switch 方案 C 全链路架构与运行流程图](docs/architecture-flowchart.png)
 
 > 无损矢量源文件：[docs/architecture-flowchart.svg](docs/architecture-flowchart.svg)（可直接在浏览器或矢量编辑器中缩放审阅）。
@@ -44,8 +52,10 @@ cc-switch-codex-autoswitch/
 ├── setup.ps1                                  # 一键初始化默认配置与可选桌面快捷方式
 ├── run-tests.ps1                              # 纯 ASCII + AST 检查 + 全部离线回归入口
 ├── docs/
-│   ├── architecture-flowchart.svg             # 全链路架构与运行流程图（矢量源图）
-│   ├── architecture-flowchart.png             # 全链路架构与运行流程图（2x 高清图）
+│   ├── workflow-overview.svg                  # 一图看懂运行流程（通俗版矢量源图）
+│   ├── workflow-overview.png                  # 一图看懂运行流程（通俗版 2x 高清图）
+│   ├── architecture-flowchart.svg             # 全链路架构与运行流程图（工程详版矢量源图）
+│   ├── architecture-flowchart.png             # 全链路架构与运行流程图（工程详版 2x 高清图）
 │   └── SECURITY-AND-DESIGN.md                 # 安全设计、状态机与测试矩阵详述
 ├── scripts/
 │   ├── cc-codex-config.ps1                    # 共享配置严格校验、原子写、互斥锁与 1 MiB 轮转日志

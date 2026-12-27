@@ -1,0 +1,293 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 1860" width="1400" height="1860">
+  <defs>
+    <style>
+      .sans { font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+    </style>
+
+    <!-- Soft Modern Gradients -->
+    <linearGradient id="bgCanvas" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+    <linearGradient id="heroGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="doneGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+
+    <!-- Subtle Elevation Shadows -->
+    <filter id="shadowLg" x="-4%" y="-8%" width="108%" height="120%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.10"/>
+    </filter>
+    <filter id="shadowSm" x="-4%" y="-8%" width="108%" height="120%">
+      <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+
+    <!-- Arrowheads -->
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arrRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#DC2626"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#6366F1"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="1400" height="1860" fill="url(#bgCanvas)"/>
+
+  <!-- ===================================================================== -->
+  <!-- HERO HEADER                                                           -->
+  <!-- ===================================================================== -->
+  <rect x="60" y="30" width="1280" height="142" rx="22" fill="url(#heroGrad)" filter="url(#shadowLg)"/>
+  <!-- Decorative soft circles -->
+  <circle cx="1270" cy="45" r="95" fill="#FFFFFF" opacity="0.08"/>
+  <circle cx="1160" cy="175" r="65" fill="#FFFFFF" opacity="0.06"/>
+
+  <text x="104" y="88" class="sans" font-size="33" font-weight="700" fill="#FFFFFF">
+    Codex 自动切号与续接任务 · 一图看懂运行流程
+  </text>
+  <text x="104" y="126" class="sans" font-size="18" fill="#E0F2FE">
+    额度快用完时，自动帮你换一个有额度的账号、重启软件并接着干活，全程不用你盯着
+  </text>
+
+  <!-- 3 Simple Feature Pills -->
+  <rect x="976" y="64" width="106" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.20"/>
+  <text x="1029" y="85" class="sans" font-size="13.5" font-weight="700" fill="#FFFFFF" text-anchor="middle">全自动省心</text>
+
+  <rect x="1094" y="64" width="122" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.20"/>
+  <text x="1155" y="85" class="sans" font-size="13.5" font-weight="700" fill="#FFFFFF" text-anchor="middle">规则可自定义</text>
+
+  <rect x="1008" y="106" width="174" height="32" rx="16" fill="#10B981" fill-opacity="0.92"/>
+  <text x="1095" y="127" class="sans" font-size="13.5" font-weight="700" fill="#FFFFFF" text-anchor="middle">输入框不锁死 · 护草稿</text>
+
+  <!-- ===================================================================== -->
+  <!-- TOP: CONTROL CENTER (桌面控制中心)                                     -->
+  <!-- ===================================================================== -->
+  <rect x="60" y="200" width="1280" height="106" rx="18" fill="#EEF2FF" stroke="#818CF8" stroke-width="2" filter="url(#shadowSm)"/>
+  <!-- Gear Icon Badge -->
+  <circle cx="118" cy="253" r="30" fill="#4F46E5"/>
+  <circle cx="118" cy="253" r="10" fill="none" stroke="#FFFFFF" stroke-width="3.2"/>
+  <path d="M118 234 v5 M118 267 v5 M99 253 h5 M132 253 h5 M105 240 l3.5 3.5 M127.5 262.5 l3.5 3.5 M131 240 l-3.5 3.5 M108.5 262.5 l-3.5 3.5" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round"/>
+
+  <text x="168" y="242" class="sans" font-size="21" font-weight="700" fill="#312E81">
+    桌面控制中心（随时按你习惯设置）
+  </text>
+  <text x="168" y="274" class="sans" font-size="15.5" fill="#334155">
+    自己决定「剩多少就换号」（默认 ≤ 10%）、「多久检查一次」（如每 30 分钟）、以及「要不要自动接着干活」。保存立刻生效。
+  </text>
+
+  <!-- Arrows from Control Center to Dual Triggers -->
+  <path d="M 370 306 L 370 344" fill="none" stroke="#6366F1" stroke-width="2.6" stroke-dasharray="6,5" marker-end="url(#arrIndigo)"/>
+  <path d="M 1030 306 L 1030 344" fill="none" stroke="#6366F1" stroke-width="2.6" stroke-dasharray="6,5" marker-end="url(#arrIndigo)"/>
+  <text x="386" y="330" class="sans" font-size="12.5" font-weight="600" fill="#4F46E5">同步你的设置</text>
+  <text x="1046" y="330" class="sans" font-size="12.5" font-weight="600" fill="#4F46E5">同步你的设置</text>
+
+  <!-- ===================================================================== -->
+  <!-- TRIGGER ROW: TWO WAYS TO START (双保险自动触发)                        -->
+  <!-- ===================================================================== -->
+  <!-- Left Card: Real-time -->
+  <rect x="60" y="350" width="618" height="148" rx="18" fill="#FFFFFF" stroke="#0EA5E9" stroke-width="2.4" filter="url(#shadowSm)"/>
+  <rect x="60" y="350" width="10" height="148" rx="5" fill="#0EA5E9"/>
+  <circle cx="116" cy="402" r="24" fill="#E0F2FE"/>
+  <!-- Lightning Icon -->
+  <path d="M119 387 L107 404 H116 L113 417 L125 399 H116 Z" fill="#0284C7"/>
+  <text x="154" y="396" class="sans" font-size="20" font-weight="700" fill="#0C4A6E">方式一：后台实时盯着（主力）</text>
+  <rect x="478" y="378" width="170" height="26" rx="13" fill="#E0F2FE"/>
+  <text x="563" y="396" class="sans" font-size="12.5" font-weight="700" fill="#0369A1" text-anchor="middle">秒级响应 · 几乎不耗电</text>
+  <text x="94" y="446" class="sans" font-size="15.5" fill="#334155">你正常用 Codex 就行，它在后台安静守着。</text>
+  <text x="94" y="474" class="sans" font-size="15.5" fill="#0369A1" font-weight="600">一发现 5 小时额度不够，或弹出「达到上限」，马上开始换号。</text>
+
+  <!-- Right Card: Scheduled -->
+  <rect x="722" y="350" width="618" height="148" rx="18" fill="#FFFFFF" stroke="#14B8A6" stroke-width="2.4" filter="url(#shadowSm)"/>
+  <rect x="722" y="350" width="10" height="148" rx="5" fill="#14B8A6"/>
+  <circle cx="778" cy="402" r="24" fill="#CCFBF1"/>
+  <!-- Clock Icon -->
+  <circle cx="778" cy="402" r="13" fill="none" stroke="#0D9488" stroke-width="2.8"/>
+  <path d="M778 394 v8 l5.5 4" fill="none" stroke="#0D9488" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="816" y="396" class="sans" font-size="20" font-weight="700" fill="#134E4A">方式二：定时巡检兜底（保险）</text>
+  <rect x="1156" y="378" width="154" height="26" rx="13" fill="#CCFBF1"/>
+  <text x="1233" y="396" class="sans" font-size="12.5" font-weight="700" fill="#0F766E" text-anchor="middle">防漏检 · 间隔自定义</text>
+  <text x="756" y="446" class="sans" font-size="15.5" fill="#334155">按你设定的时间（比如每 30 分钟）自动再检查一遍。</text>
+  <text x="756" y="474" class="sans" font-size="15.5" fill="#0F766E" font-weight="600">两种方式共用「防撞锁」，不会同时运行或重复切号。</text>
+
+  <!-- Converge to Step 1 -->
+  <path d="M 369 498 L 369 528 L 490 528 L 490 554" fill="none" stroke="#2563EB" stroke-width="3" marker-end="url(#arrBlue)"/>
+  <path d="M 1031 498 L 1031 528 L 490 528 L 490 554" fill="none" stroke="#0D9488" stroke-width="3"/>
+  <rect x="380" y="514" width="220" height="26" rx="13" fill="#2563EB"/>
+  <text x="490" y="532" class="sans" font-size="13" font-weight="700" fill="#FFFFFF" text-anchor="middle">任一触发 → 启动 5 步自动流程</text>
+
+  <!-- ===================================================================== -->
+  <!-- STEP 1: CHECK CURRENT QUOTA                                           -->
+  <!-- ===================================================================== -->
+  <rect x="60" y="562" width="850" height="148" rx="18" fill="#FFFFFF" stroke="#3B82F6" stroke-width="2.2" filter="url(#shadowSm)"/>
+  <circle cx="116" cy="636" r="28" fill="#2563EB"/>
+  <text x="116" y="645" class="sans" font-size="24" font-weight="700" fill="#FFFFFF" text-anchor="middle">1</text>
+
+  <text x="166" y="608" class="sans" font-size="22" font-weight="700" fill="#1E3A8A">检查当前账号还剩多少额度</text>
+  <text x="166" y="643" class="sans" font-size="16" fill="#334155">· 实时刷新 CC Switch 里正在用的这张卡，拿到最新真实余额（不用旧缓存）。</text>
+  <text x="166" y="673" class="sans" font-size="16" fill="#334155">· <tspan font-weight="700" fill="#1D4ED8">只看「5 小时额度」</tspan>，每周额度绝不会误触发换号。</text>
+
+  <!-- Side Exit 1: Enough Quota -->
+  <line x1="910" y1="636" x2="968" y2="636" stroke="#059669" stroke-width="3" marker-end="url(#arrGreen)"/>
+  <text x="939" y="625" class="sans" font-size="13" font-weight="700" fill="#059669" text-anchor="middle">还够</text>
+  <rect x="976" y="576" width="364" height="120" rx="16" fill="#ECFDF5" stroke="#10B981" stroke-width="2" filter="url(#shadowSm)"/>
+  <circle cx="1024" cy="636" r="20" fill="#10B981"/>
+  <path d="M1015 636 l6 6 l12 -13" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="1060" y="626" class="sans" font-size="18.5" font-weight="700" fill="#065F46">额度充足，直接结束</text>
+  <text x="1060" y="655" class="sans" font-size="14.5" fill="#047857">不切号、不重启、完全不打扰你</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="485" y1="710" x2="485" y2="752" stroke="#2563EB" stroke-width="3" marker-end="url(#arrBlue)"/>
+  <text x="502" y="737" class="sans" font-size="13.5" font-weight="700" fill="#DC2626">不够了（如 ≤ 10% 或提示上限）</text>
+
+  <!-- ===================================================================== -->
+  <!-- STEP 2: PICK BEST BACKUP ACCOUNT                                      -->
+  <!-- ===================================================================== -->
+  <rect x="60" y="760" width="850" height="154" rx="18" fill="#FFFFFF" stroke="#3B82F6" stroke-width="2.2" filter="url(#shadowSm)"/>
+  <circle cx="116" cy="837" r="28" fill="#2563EB"/>
+  <text x="116" y="846" class="sans" font-size="24" font-weight="700" fill="#FFFFFF" text-anchor="middle">2</text>
+
+  <text x="166" y="806" class="sans" font-size="22" font-weight="700" fill="#1E3A8A">从备用账号里挑一个最划算的</text>
+  <text x="166" y="841" class="sans" font-size="16" fill="#334155">· 刷新全部备用账号的真实余额，跳过报错、查不到、或也快用完的账号。</text>
+  <text x="166" y="871" class="sans" font-size="16" fill="#334155">· 挑选顺序：<tspan font-weight="700" fill="#1D4ED8">① 5 小时重置越近越优先</tspan>　→　<tspan font-weight="700" fill="#1D4ED8">② 重置一样就选余额最多的</tspan>。</text>
+
+  <!-- Side Friendly Tip Card for Step 2 -->
+  <line x1="910" y1="837" x2="968" y2="837" stroke="#3B82F6" stroke-width="2.2" stroke-dasharray="5,5"/>
+  <rect x="976" y="776" width="364" height="122" rx="16" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.8"/>
+  <text x="1006" y="810" class="sans" font-size="16.5" font-weight="700" fill="#1E40AF">小贴士：为什么不直接选 100%？</text>
+  <text x="1006" y="840" class="sans" font-size="14.5" fill="#1E3A8A">如果 A 账号 1 小时后就刷新回满血，</text>
+  <text x="1006" y="865" class="sans" font-size="14.5" fill="#1E3A8A">先用它比浪费掉即将重置的额度更划算！</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="485" y1="914" x2="485" y2="956" stroke="#2563EB" stroke-width="3" marker-end="url(#arrBlue)"/>
+  <text x="502" y="941" class="sans" font-size="13.5" font-weight="700" fill="#1D4ED8">选中最优备用账号</text>
+
+  <!-- ===================================================================== -->
+  <!-- STEP 3: VERIFY & SWITCH CARD                                          -->
+  <!-- ===================================================================== -->
+  <rect x="60" y="964" width="850" height="154" rx="18" fill="#FFFFFF" stroke="#7C3AED" stroke-width="2.2" filter="url(#shadowSm)"/>
+  <circle cx="116" cy="1041" r="28" fill="#7C3AED"/>
+  <text x="116" y="1050" class="sans" font-size="24" font-weight="700" fill="#FFFFFF" text-anchor="middle">3</text>
+
+  <text x="166" y="1010" class="sans" font-size="22" font-weight="700" fill="#4C1D95">核对身份无误，点击切换账号卡</text>
+  <text x="166" y="1045" class="sans" font-size="16" fill="#334155">· 严格核对<tspan font-weight="700" fill="#5B21B6">完整账号名</tspan>找到对应的那张卡片（绝不靠简称或行号瞎猜）。</text>
+  <text x="166" y="1075" class="sans" font-size="16" fill="#334155">· 只点<tspan font-weight="700" fill="#5B21B6">一次切换</tspan>，点完立刻再看一眼界面，确认新卡真的变成「使用中」。</text>
+
+  <!-- Side Exit 3: Any Error / Ambiguity -->
+  <line x1="910" y1="1041" x2="968" y2="1041" stroke="#DC2626" stroke-width="3" marker-end="url(#arrRed)"/>
+  <text x="939" y="1030" class="sans" font-size="13" font-weight="700" fill="#DC2626" text-anchor="middle">异常</text>
+  <rect x="976" y="974" width="364" height="134" rx="16" fill="#FEF2F2" stroke="#EF4444" stroke-width="2" filter="url(#shadowSm)"/>
+  <circle cx="1024" cy="1041" r="20" fill="#DC2626"/>
+  <!-- Stop/Lock X -->
+  <path d="M1017 1034 l14 14 M1031 1034 l-14 14" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round"/>
+  <text x="1060" y="1024" class="sans" font-size="18.5" font-weight="700" fill="#991B1B">立刻暂停并上锁保护</text>
+  <text x="1060" y="1053" class="sans" font-size="14.5" fill="#7F1D1D">找不到唯一卡或结果不确定时，</text>
+  <text x="1060" y="1076" class="sans" font-size="14.5" fill="#7F1D1D">绝不瞎重试、绝不重启，等你核实</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="485" y1="1118" x2="485" y2="1160" stroke="#7C3AED" stroke-width="3" marker-end="url(#arrGreen)"/>
+  <text x="502" y="1145" class="sans" font-size="13.5" font-weight="700" fill="#059669">确认新账号已生效</text>
+
+  <!-- ===================================================================== -->
+  <!-- STEP 4: SAFELY RESTART CODEX DESKTOP                                  -->
+  <!-- ===================================================================== -->
+  <rect x="60" y="1168" width="850" height="142" rx="18" fill="#FFFFFF" stroke="#7C3AED" stroke-width="2.2" filter="url(#shadowSm)"/>
+  <circle cx="116" cy="1239" r="28" fill="#7C3AED"/>
+  <text x="116" y="1248" class="sans" font-size="24" font-weight="700" fill="#FFFFFF" text-anchor="middle">4</text>
+
+  <text x="166" y="1212" class="sans" font-size="22" font-weight="700" fill="#4C1D95">安全重启 Codex 桌面端，回到原对话</text>
+  <text x="166" y="1247" class="sans" font-size="16" fill="#334155">· 先礼貌请求关闭 Codex，确保新账号真正被客户端加载进去。</text>
+  <text x="166" y="1277" class="sans" font-size="16" fill="#334155">· 重新打开后，<tspan font-weight="700" fill="#5B21B6">自动直达刚才还没跑完的那个聊天窗口</tspan>。</text>
+
+  <!-- Side Protection Card for Step 4 -->
+  <line x1="910" y1="1239" x2="968" y2="1239" stroke="#7C3AED" stroke-width="2.2" stroke-dasharray="5,5"/>
+  <rect x="976" y="1182" width="364" height="114" rx="16" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.8"/>
+  <text x="1006" y="1216" class="sans" font-size="17" font-weight="700" fill="#5B21B6">绝对不会误关你的其他软件</text>
+  <text x="1006" y="1246" class="sans" font-size="14.5" fill="#4C1D95">VS Code、浏览器、其他终端工具</text>
+  <text x="1006" y="1271" class="sans" font-size="14.5" fill="#4C1D95">都会被严格隔离，纹丝不动</text>
+
+  <!-- Arrow 4 -> 5 -->
+  <line x1="485" y1="1310" x2="485" y2="1352" stroke="#059669" stroke-width="3" marker-end="url(#arrGreen)"/>
+  <text x="502" y="1337" class="sans" font-size="13.5" font-weight="700" fill="#059669">桌面端重新打开就绪</text>
+
+  <!-- ===================================================================== -->
+  <!-- STEP 5: CONTINUE UNFINISHED TASK                                      -->
+  <!-- ===================================================================== -->
+  <rect x="60" y="1360" width="850" height="156" rx="18" fill="#FFFFFF" stroke="#059669" stroke-width="2.4" filter="url(#shadowSm)"/>
+  <circle cx="116" cy="1438" r="28" fill="#059669"/>
+  <text x="116" y="1447" class="sans" font-size="24" font-weight="700" fill="#FFFFFF" text-anchor="middle">5</text>
+
+  <text x="166" y="1406" class="sans" font-size="22" font-weight="700" fill="#064E3B">自动发「继续完成任务」无缝续接</text>
+  <text x="166" y="1441" class="sans" font-size="16" fill="#334155">· 核对当前确实是那个未完成会话，并且输入框是空的。</text>
+  <text x="166" y="1471" class="sans" font-size="16" fill="#334155">· 直接像你本人一样发出 <tspan font-weight="700" fill="#047857">「继续完成任务」</tspan>，确认它真的开始干活，</text>
+  <text x="180" y="1496" class="sans" font-size="15.5" font-weight="700" fill="#059669">并且输入框完全正常，不会出现「已在另一个应用中打开」锁条！</text>
+
+  <!-- Side Exit 5: Draft Guard -->
+  <line x1="910" y1="1438" x2="968" y2="1438" stroke="#D97706" stroke-width="3" marker-end="url(#arrAmber)"/>
+  <text x="939" y="1427" class="sans" font-size="13" font-weight="700" fill="#B45309" text-anchor="middle">有草稿</text>
+  <rect x="976" y="1376" width="364" height="124" rx="16" fill="#FFFBEB" stroke="#F59E0B" stroke-width="2" filter="url(#shadowSm)"/>
+  <circle cx="1024" cy="1438" r="20" fill="#F59E0B"/>
+  <text x="1024" y="1445" class="sans" font-size="22" font-weight="700" fill="#FFFFFF" text-anchor="middle">!</text>
+  <text x="1060" y="1424" class="sans" font-size="18.5" font-weight="700" fill="#92400E">保护草稿，不乱覆盖</text>
+  <text x="1060" y="1453" class="sans" font-size="14.5" fill="#78350F">如果你输入框里有打了一半的字，</text>
+  <text x="1060" y="1476" class="sans" font-size="14.5" fill="#78350F">脚本会自动停手，交给你自己发送</text>
+
+  <!-- Arrow 5 -> Done -->
+  <line x1="485" y1="1516" x2="485" y2="1558" stroke="#059669" stroke-width="3.2" marker-end="url(#arrGreen)"/>
+
+  <!-- ===================================================================== -->
+  <!-- SUCCESS BANNER                                                        -->
+  <!-- ===================================================================== -->
+  <rect x="60" y="1566" width="1280" height="86" rx="18" fill="url(#doneGrad)" filter="url(#shadowLg)"/>
+  <circle cx="396" cy="1596" r="17" fill="#FFFFFF" fill-opacity="0.22"/>
+  <path d="M388.5 1596 l5 5 l10.5 -11" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="720" y="1604" class="sans" font-size="24" font-weight="700" fill="#FFFFFF" text-anchor="middle">
+    大功告成！新账号已无缝接手，你的任务继续自动往下跑
+  </text>
+  <text x="720" y="1632" class="sans" font-size="14.5" fill="#D1FAE5" text-anchor="middle">
+    小日志自动控制在 1 MB 以内，不用担心占硬盘 · 下次如果额度再不够，会自动再来一轮
+  </text>
+
+  <!-- ===================================================================== -->
+  <!-- BOTTOM: 4 PLAIN-LANGUAGE SAFETY PROMISES                              -->
+  <!-- ===================================================================== -->
+  <rect x="60" y="1682" width="1280" height="122" rx="18" fill="#0F172A" filter="url(#shadowSm)"/>
+  <text x="94" y="1714" class="sans" font-size="15.5" font-weight="700" fill="#38BDF8">给你吃颗定心丸 · 4 条铁律保护你的电脑和账号</text>
+
+  <rect x="90" y="1728" width="290" height="58" rx="10" fill="#1E293B"/>
+  <text x="110" y="1752" class="sans" font-size="14.5" font-weight="700" fill="#F8FAFC">① 不碰密码与隐私</text>
+  <text x="110" y="1773" class="sans" font-size="12.5" fill="#CBD5E1">不读密码令牌，不泄露邮箱和聊天内容</text>
+
+  <rect x="398" y="1728" width="290" height="58" rx="10" fill="#1E293B"/>
+  <text x="418" y="1752" class="sans" font-size="14.5" font-weight="700" fill="#F8FAFC">② 不误关其他软件</text>
+  <text x="418" y="1773" class="sans" font-size="12.5" fill="#CBD5E1">只重启 Codex 桌面端，保护你的工作环境</text>
+
+  <rect x="706" y="1728" width="290" height="58" rx="10" fill="#1E293B"/>
+  <text x="726" y="1752" class="sans" font-size="14.5" font-weight="700" fill="#F8FAFC">③ 不覆盖你的草稿</text>
+  <text x="726" y="1773" class="sans" font-size="12.5" fill="#CBD5E1">输入框里有未发文字时，自动停手保护</text>
+
+  <rect x="1014" y="1728" width="296" height="58" rx="10" fill="#1E293B"/>
+  <text x="1034" y="1752" class="sans" font-size="14.5" font-weight="700" fill="#F8FAFC">④ 拿不准就立刻暂停</text>
+  <text x="1034" y="1773" class="sans" font-size="12.5" fill="#CBD5E1">遇异常自动上锁，绝不瞎点或反复重试</text>
+
+  <!-- Footer -->
+  <text x="700" y="1836" class="sans" font-size="13" fill="#64748B" text-anchor="middle">
+    CC Switch × Codex Desktop 自动切号与续接（通俗版总览图）  ·  如需查看技术实现细节，请参阅同目录 architecture-flowchart.svg
+  </text>
+</svg>
