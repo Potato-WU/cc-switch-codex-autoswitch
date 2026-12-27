@@ -177,9 +177,11 @@ try {
     Assert-True ($tailState.FileLength -gt 64MB) 'Large fixture exceeds 64 MiB'
     Assert-Equal $tailState.UnfinishedTurnId 'tail64' 'Recovered the open turn in the largest tail window'
     Assert-True (!(Test-CcExecContext $tailState)) 'Missing policy never falls back to default CLI permissions'
+    $bounded = Read-RolloutFirstLineAndTailLines -FilePath $tail64 -TailBytes 4096
+    Assert-True ($bounded.FileLength -gt 64MB) 'Bounded read records exact snapshot length'
     [IO.File]::AppendAllText($tail64,'{"fragment":')
     $partialRefused = $false
-    try { [void](Get-CodexRolloutLifecycleState $tail64) } catch { $partialRefused = $_.Exception.Message -eq 'ROLLOUT_PARTIAL_LINE' }
+    try { [void](Get-CodexRolloutLifecycleState $tail64 -MaxTransientRetries 0) } catch { $partialRefused = $_.Exception.Message -eq 'ROLLOUT_PARTIAL_LINE' }
     Assert-True $partialRefused 'Unfinished last line cannot authorize continuation'
     Remove-Item -LiteralPath $tail64 -Force
     $foundDefault = Find-InterruptedCodexDesktopTasks -SessionsRoot $sessRoot -LookbackMinutes 60 -ReferenceNowUtc $nowUtc
@@ -540,6 +542,13 @@ try {
     Assert-True (Test-CcRootCmdMatchesThreadDeepLink '"C:\Apps\chatgpt-desktop.exe" --single-argument codex://threads/11111111-1111-1111-1111-111111111111' '11111111-1111-1111-1111-111111111111') 'Exact deep-link UUID matches'
     Assert-True (!(Test-CcRootCmdMatchesThreadDeepLink '"C:\Apps\chatgpt-desktop.exe" --single-argument codex://threads/22222222-2222-2222-2222-222222222222' '11111111-1111-1111-1111-111111111111')) 'Different deep-link UUID rejected'
     Assert-True (!(Test-CcRootCmdMatchesThreadDeepLink '"C:\Apps\ChatGPT.exe"' '11111111-1111-1111-1111-111111111111')) 'Plain launch without thread UUID rejected'
+
+    # Verify Markdown backtick-stripped & double-ellipsis toolbar title matching
+    $bt = [string][char]0x0060
+    $el = [string][char]0x2026
+    Assert-True (Test-DesktopThreadTitleMatches -ExpectedTitle "Audit ${bt}C:\path\file.ps1${bt} now$el" -ActualTitle "Audit C:\path\file.ps1 now$el") 'Backtick-stripped toolbar title matches'
+    Assert-True (Test-DesktopThreadTitleMatches -ExpectedTitle "Audit ${bt}C:\path\file.ps1${bt} long suffix here$el" -ActualTitle "Audit C:\path\file.ps1 long$el") 'Double-ellipsis truncated backtick-stripped title matches'
+    Assert-True (!(Test-DesktopThreadTitleMatches -ExpectedTitle "Audit ${bt}C:\path\file.ps1${bt} now$el" -ActualTitle "Different thread title$el")) 'Unrelated toolbar title rejected'
 
     Write-Output "ALL $($script:PassedAssertions) STAGE-3 TASK CONTINUATION OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CODEX SESSIONS TOUCHED)."
     exit 0

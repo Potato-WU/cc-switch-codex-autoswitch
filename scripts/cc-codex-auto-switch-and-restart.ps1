@@ -49,6 +49,8 @@ param(
     [int]$TaskLookbackMinutes = 60,
     [switch]$IncludeAbortedTasks,
     [switch]$AllowMultipleTasks,
+    [ValidateSet('Block', 'ResumeLatest', 'SwitchOnly')]
+    [string]$MultiTaskPolicy = 'Block',
     [switch]$WaitForTaskCompletion,
     [string]$ContinuationPrompt = '',
     [switch]$LoadFunctionsOnly
@@ -407,6 +409,8 @@ function Invoke-AutoSwitchAndRestartCore {
         [string]$QuotaThresholdOperator = 'LessThan',
         [string]$TriggerEventKey = '',
         [switch]$AllowMultipleTasks,
+        [ValidateSet('Block', 'ResumeLatest', 'SwitchOnly')]
+        [string]$MultiTaskPolicy = 'Block',
         [ValidateRange(30,3600)][int]$WatcherCooldownSeconds = 180,
         [switch]$BypassQuotaGateOnRecentUsageLimit,
         [switch]$SkipRestart,
@@ -581,7 +585,15 @@ function Invoke-AutoSwitchAndRestartCore {
         }
     }
     if ($AutoContinueTasks -and $preRestartTasks.Count -gt 1 -and !$AllowMultipleTasks) {
-        return New-PipelineResult -Status BLOCKED -ReasonCode MULTIPLE_UNFINISHED_TASKS_AMBIGUOUS -Detail 'Resolve multiple unfinished tasks before switching.'
+        if ($MultiTaskPolicy -ceq 'ResumeLatest') {
+            $preRestartTasks = @($preRestartTasks[0])
+            $preTaskIdsStr = [string]$preRestartTasks[0].ThreadId
+        } elseif ($MultiTaskPolicy -ceq 'SwitchOnly') {
+            $preRestartTasks = @()
+            $preTaskIdsStr = ''
+        } else {
+            return New-PipelineResult -Status BLOCKED -ReasonCode MULTIPLE_UNFINISHED_TASKS_AMBIGUOUS -Detail 'Resolve multiple unfinished tasks before switching.'
+        }
     }
     # 4. Safe Dry-Run exit when -Apply is NOT set
     if (-not $Apply) {
@@ -876,7 +888,17 @@ function Invoke-AutoSwitchAndRestartCore {
                 $preRestartTasks = @($freshTaskSnap)
             }
             $preTaskIdsStr = (@($preRestartTasks | ForEach-Object { [string]$_.ThreadId }) -join ',')
-            if ($AutoContinueTasks -and $preRestartTasks.Count -gt 1 -and !$AllowMultipleTasks) { throw 'AMBIGUOUS_TASKS' }
+            if ($AutoContinueTasks -and $preRestartTasks.Count -gt 1 -and !$AllowMultipleTasks) {
+                if ($MultiTaskPolicy -ceq 'ResumeLatest') {
+                    $preRestartTasks = @($preRestartTasks[0])
+                    $preTaskIdsStr = [string]$preRestartTasks[0].ThreadId
+                } elseif ($MultiTaskPolicy -ceq 'SwitchOnly') {
+                    $preRestartTasks = @()
+                    $preTaskIdsStr = ''
+                } else {
+                    throw 'AMBIGUOUS_TASKS'
+                }
+            }
         } catch {
             Write-AutoSwitchLatchFile $LatchFilePath 'LOCKED_TASK_SCAN' 'TASK_SCAN_FAILED'
             return New-PipelineResult -Status UNKNOWN_LOCKED -ReasonCode TASK_SCAN_FAILED -Detail 'Cannot verify unfinished tasks, restart stopped.' -LatchActive $true
@@ -1736,6 +1758,7 @@ try {
         -QuotaThresholdOperator $QuotaThresholdOperator `
         -TriggerEventKey $TriggerEventKey `
         -AllowMultipleTasks:$AllowMultipleTasks `
+        -MultiTaskPolicy $MultiTaskPolicy `
         -WatcherCooldownSeconds $WatcherCooldownSeconds `
         -BypassQuotaGateOnRecentUsageLimit:$BypassQuotaGateOnRecentUsageLimit `
         -SkipRestart:$SkipRestart `

@@ -265,7 +265,10 @@ function Test-WatcherShouldTriggerPipeline {
         [AllowNull()][Nullable[datetime]]$LastTriggerCompletedUtc,
         [Parameter(Mandatory = $true)]$SeenDedupKeys,
         [bool]$LatchIsLocked = $false,
-        [bool]$SwitchMutexBusy = $false
+        [bool]$SwitchMutexBusy = $false,
+        [string]$LastTriggerOutcome = 'SWITCHED',
+        [string]$LastTriggerSignalType = '',
+        [int]$FailureBackoffSeconds = 15
     )
 
     if ($null -eq $Signal -or (-not [bool]$Signal.Triggered)) {
@@ -285,8 +288,19 @@ function Test-WatcherShouldTriggerPipeline {
     }
     if ($null -ne $LastTriggerCompletedUtc) {
         $elapsed = ($NowUtc - ([datetime]$LastTriggerCompletedUtc)).TotalSeconds
-        if ($elapsed -lt [int]$Config.WatcherCooldownSeconds) {
-            return [pscustomobject]@{ ShouldTrigger = $false; SkipReason = 'COOLDOWN_ACTIVE' }
+        if ($LastTriggerOutcome -ceq 'FAILED_PRECHECK') {
+            if ($Signal.SignalType -ceq 'USAGE_LIMIT_EXCEEDED' -and $LastTriggerSignalType -cne 'USAGE_LIMIT_EXCEEDED') {
+                # Allow urgent escalation from threshold precheck failure to usage_limit_exceeded immediately.
+            } else {
+                $effectiveCooldown = [Math]::Min([int]$Config.WatcherCooldownSeconds, $FailureBackoffSeconds)
+                if ($elapsed -lt $effectiveCooldown) {
+                    return [pscustomobject]@{ ShouldTrigger = $false; SkipReason = 'COOLDOWN_ACTIVE' }
+                }
+            }
+        } else {
+            if ($elapsed -lt [int]$Config.WatcherCooldownSeconds) {
+                return [pscustomobject]@{ ShouldTrigger = $false; SkipReason = 'COOLDOWN_ACTIVE' }
+            }
         }
     }
     return [pscustomobject]@{ ShouldTrigger = $true; SkipReason = 'OK' }
@@ -388,6 +402,8 @@ try {
     $lastReconcile = [DateTime]::UtcNow
     $seenKeys  = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $lastTriggerCompletedUtc = $null
+    $lastTriggerOutcome = 'NONE'
+    $lastTriggerSignalType = ''
     $triggerCount = 0
     $startedAtUtc = (Get-Date).ToUniversalTime()
 
@@ -498,7 +514,9 @@ try {
                     -LastTriggerCompletedUtc $lastTriggerCompletedUtc `
                     -SeenDedupKeys $seenKeys `
                     -LatchIsLocked $latchLocked `
-                    -SwitchMutexBusy $mutexBusy
+                    -SwitchMutexBusy $mutexBusy `
+                    -LastTriggerOutcome $lastTriggerOutcome `
+                    -LastTriggerSignalType $lastTriggerSignalType
 
                 if (-not [bool]$dec.ShouldTrigger) {
                     Write-CcRotatedLog -LogPath $LogPath -Tag 'WATCHER_SKIP' -Message ("Signal=$($sig.SignalType) skipped: $($dec.SkipReason)") -MaxLogBytes $cfg.MaxLogBytes
@@ -512,6 +530,8 @@ try {
 
                 if ($DryRunWatcher) {
                     $lastTriggerCompletedUtc = (Get-Date).ToUniversalTime()
+                    $lastTriggerOutcome = 'SWITCHED'
+                    $lastTriggerSignalType = [string]$sig.SignalType
                     Write-CcRotatedLog -LogPath $LogPath -Tag 'WATCHER_DRYRUN' -Message ("DryRunWatcher: would invoke pipeline with threshold=$($cfg.QuotaThresholdOperator) $($cfg.QuotaThresholdPercent)% mode=$($cfg.ContinuationMode)") -MaxLogBytes $cfg.MaxLogBytes
                     continue
                 }
@@ -530,22 +550,35 @@ try {
                     $pArgs += @('-BypassQuotaGateOnRecentUsageLimit','-TriggerEventKey',([string]$sig.DedupKey))
                 }
                 if ([string]$cfg.ContinuationMode -cne 'DetectOnly') {
-                    $pArgs += @('-AutoContinueTasks', '-ContinuationMode', ([string]$cfg.ContinuationMode))
+                    $pArgs += @('-AutoContinueTasks', '-ContinuationMode', ([string]$cfg.ContinuationMode), '-MultiTaskPolicy', 'ResumeLatest')
                 }
                 if ([bool]$cfg.IncludeAbortedTasks)      { $pArgs += '-IncludeAbortedTasks' }
                 if ([bool]$cfg.RestoreWindowIfMinimized) { $pArgs += '-RestoreWindowIfMinimized' }
 
+                $runOutcome = 'SWITCHED'
                 try {
                     $outLines = & (Join-Path $PSHOME 'powershell.exe') @pArgs 2>&1
                     $ec = $LASTEXITCODE
                     $statusLine = Get-CcPipelineSummary $outLines
                     Write-CcRotatedLog -LogPath $LogPath -Tag 'WATCHER_RESULT' -Message ("ExitCode=$ec | $statusLine") -MaxLogBytes $cfg.MaxLogBytes
                     Write-WatcherStatusFile -Path $StatusFilePath -State 'RUNNING' -LastNote ("Last run exit=$ec ($($sig.SignalType))") -Config $cfg -TriggerCount $triggerCount
+                    if ($ec -eq 0 -and $statusLine -match 'Status=NO_SWITCH_NEEDED') {
+                        $runOutcome = 'NO_SWITCH'
+                    } elseif ($ec -eq 0) {
+                        $runOutcome = 'SWITCHED'
+                    } elseif ($statusLine -match 'Status=(BLOCKED|FAILED|ABORTED)' -and (-not (Test-IsAutoSwitchLatchLocked -Path $LatchFilePath))) {
+                        $runOutcome = 'FAILED_PRECHECK'
+                    } else {
+                        $runOutcome = 'SWITCHED'
+                    }
                 } catch {
+                    $runOutcome = 'FAILED_PRECHECK'
                     Write-CcRotatedLog -LogPath $LogPath -Tag 'WATCHER_ERROR' -Message 'Pipeline invocation failed.' -MaxLogBytes $cfg.MaxLogBytes
                 }
 
                 $lastTriggerCompletedUtc = (Get-Date).ToUniversalTime()
+                $lastTriggerOutcome = $runOutcome
+                $lastTriggerSignalType = [string]$sig.SignalType
                 $pendingPaths.Enqueue('!RESCAN')
               } catch {
                 if (!$retryCounts.ContainsKey($fp)) { $retryCounts[$fp] = 0 }

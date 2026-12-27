@@ -3,7 +3,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](#环境要求)
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell)](#环境要求)
 [![Encoding](https://img.shields.io/badge/Scripts-Pure%207--bit%20ASCII-059669)](#安全红线与设计边界)
-[![Tests](https://img.shields.io/badge/Offline%20Tests-442%2F442%20Passed-10B981)](#自检与离线测试)
+[![Tests](https://img.shields.io/badge/Offline%20Tests-456%2F456%20Passed-10B981)](#自检与离线测试)
 [![License](https://img.shields.io/badge/License-MIT-64748B)](LICENSE)
 
 一套运行于 **Windows PowerShell 5.1** 的零人工干预自动化工具集，用于监控 **Codex Desktop** 当前账号的 **5 小时额度**，在额度触及自定义阈值或收到官方上限错误时自动完成：
@@ -58,9 +58,9 @@ cc-switch-codex-autoswitch/
 │   ├── cc-candidate-refresh-windowfix.readonly.ps1 # 授权中心 ChatGPT 分组候选刷新与排序（只读）
 │   └── cc-codex-card-switch-windowfix.probe.ps1    # 身份绑定单次 Invoke 切卡探针
 └── tests/
-    ├── cc-codex-scheme-c.offline.tests.ps1              # 76 项断言（含真实临时目录 FSW 与并发日志轮转）
-    ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 118 项断言
-    ├── cc-codex-task-continuation.offline.tests.ps1     # 116 项断言
+    ├── cc-codex-scheme-c.offline.tests.ps1              # 80 项断言（含真实临时目录 FSW、并发日志轮转与失败升级）
+    ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 124 项断言（含 MultiTaskPolicy Block/ResumeLatest）
+    ├── cc-codex-task-continuation.offline.tests.ps1     # 120 项断言（含 64 MiB 尾扫与反引号标题兼容）
     ├── cc-codex-candidate-card-map.readonly.offline.tests.ps1 # 67 项断言
     └── cc-codex-card-switch-windowfix.probe.offline.tests.ps1 # 65 项断言
 ```
@@ -95,7 +95,7 @@ cd <你的仓库名>
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
 ```
 
-预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**442 项断言**）。
+预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**456 项断言**）。
 
 ### 3. 初始化配置并创建桌面快捷方式
 

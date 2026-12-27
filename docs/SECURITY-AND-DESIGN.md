@@ -56,15 +56,15 @@
   3. 聚焦与草稿保护：归一化 `\r\n` 处理空 `ProseMirror-trailingBreak`（`"\n"`）；发现非空草稿立即返回 `DESKTOP_COMPOSER_NOT_EMPTY` 中止；调用 `SetFocus()` 后再次复核输入框为空，再填入并发送 `继续完成任务`。
   4. 闭环验证：持续轮询原 rollout 直到观测到全新 `task_started` / `task_complete` 且 `NewTurnId != OldTurnId`，才写入回执并清除锁存，返回 `SWITCH_RESTART_AND_CONTINUATION_VERIFIED`。
 
-## 3. 离线测试覆盖矩阵（共 442 项断言）
+## 3. 离线测试覆盖矩阵（共 456 项断言）
 
 所有测试仅使用临时目录、内存对象与纯虚构 `.invalid` 数据，可通过 `.\run-tests.ps1` 一键复现：
 
 | 测试套件 | 断言数 | 主要覆盖内容 |
 | --- | ---: | --- |
-| `cc-codex-scheme-c.offline.tests.ps1` | 76 | 配置严格校验与原子写、3 线程并发日志轮转与邮箱脱敏、UTF-8 跨块/截断/重写偏移校验、双信号与周额度忽略、去重/冷却/锁存/互斥、临时目录真实 `FileSystemWatcher`、任务名与 `Principal.UserId` 归属回归 |
-| `cc-codex-auto-switch-and-restart.offline.tests.ps1` | 118 | 额度门闸、`-ForceCheck`、联动候选下限、Dry-Run 默认保护、Snapshot 3 漂移拦截、切卡失败锁存与不重启、定向进程身份隔离、动态模块加载隔离 |
-| `cc-codex-task-continuation.offline.tests.ps1` | 116 | 64 MiB 尾扫、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、防重回执、深链 UUID 校验、ProseMirror `\r\n` 与聚焦后草稿竞争保护、零隐私泄漏 |
+| `cc-codex-scheme-c.offline.tests.ps1` | 80 | 配置严格校验与原子写、3 线程并发日志轮转与邮箱脱敏、UTF-8 跨块/截断/重写偏移校验、双信号与周额度忽略、去重/冷却/锁存/互斥、预检失败短退避与 `USAGE_LIMIT_EXCEEDED` 升级、临时目录真实 `FileSystemWatcher`、任务名与 `Principal.UserId` 归属回归 |
+| `cc-codex-auto-switch-and-restart.offline.tests.ps1` | 124 | 额度门闸、`-ForceCheck`、联动候选下限、Dry-Run 默认保护、Snapshot 3 漂移拦截、切卡失败锁存与不重启、定向进程身份隔离、动态模块加载隔离、`MultiTaskPolicy` (`Block` / `ResumeLatest`) |
+| `cc-codex-task-continuation.offline.tests.ps1` | 120 | 64 MiB 尾扫与有界字节读、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、防重回执、深链 UUID 校验、反引号/双省略号工具栏标题兼容、ProseMirror `\r\n` 与聚焦后草稿竞争保护、零隐私泄漏 |
 | `cc-codex-candidate-card-map.readonly.offline.tests.ps1` | 67 | 唯一匹配、全/半角原字面保留、拒绝短后缀猜测、重复与脱敏绑定拒绝、跨快照漂移检测、零邮箱泄漏 |
 | `cc-codex-card-switch-windowfix.probe.offline.tests.ps1` | 65 | Tauri 窗口唯一筛选（0/多窗/IPC 辅助窗/最小化/隐藏/错误页签）与 Codex 卡页状态校验 |
 

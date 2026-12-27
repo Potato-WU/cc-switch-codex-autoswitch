@@ -699,6 +699,31 @@ try {
     Assert-True (!(Test-CcPinnedDesktopProcessIdentity -ProcessId 9999 -ProcessPath "$instLoc\app\resources\codex.exe" -ProcessSessionId 1 -ProcessStartTimeUtc $t0 -ExpectedInstallLocation $instLoc -ExpectedSessionId 1 -ExpectedCreatedUtc $t0 -ProtectedPids @(9999))) 'Pinned identity rejects protected PID even inside same install path'
     Assert-True (!(Test-CcPinnedDesktopProcessIdentity -ProcessId 5555 -ProcessPath 'C:\Windows\System32\notepad.exe' -ProcessSessionId 1 -ProcessStartTimeUtc $t0 -ExpectedInstallLocation $instLoc -ExpectedSessionId 1 -ExpectedCreatedUtc $t0 -ProtectedPids @())) 'Pinned identity rejects foreign executable'
 
+    # Multi-task policy regressions (Block default vs ResumeLatest)
+    $mt1 = [pscustomobject]@{ ThreadId = 'tid-latest'; State = 'FAILED_USAGE_LIMIT'; UnfinishedTurnId = 'u1'; LastEventTimestampUtc = $t0; LimitAccountHash = '111122223333' }
+    $mt2 = [pscustomobject]@{ ThreadId = 'tid-older';  State = 'FAILED_USAGE_LIMIT'; UnfinishedTurnId = 'u2'; LastEventTimestampUtc = $t0.AddMinutes(-1); LimitAccountHash = '111122223333' }
+    $mBlock = New-DefaultMocks -ActivePct 5
+    $rBlock = Invoke-AutoSwitchAndRestartCore -Apply -UnattendedAutoSwitch -AutoContinueTasks -MultiTaskPolicy 'Block' -LatchFilePath (New-TempLatch) `
+        -ClockProvider $mBlock.ClockProvider -ActiveQuotaProvider $mBlock.ActiveQuotaProvider -CandidateMapProvider $mBlock.CandidateMapProvider `
+        -CodexTreeProvider $mBlock.CodexTreeProvider -ConfirmProvider $mBlock.ConfirmProvider -PreSwitchVerifyProvider $mBlock.PreSwitchVerifyProvider `
+        -SwitchInvokeProvider $mBlock.SwitchInvokeProvider -PostSwitchVerifyProvider $mBlock.PostSwitchVerifyProvider -CodexRestartProvider $mBlock.CodexRestartProvider `
+        -PreRestartTaskProvider ({ return [pscustomobject]@{ UnfinishedTasks = @($mt1, $mt2) } }.GetNewClosure())
+    Assert-Equal $rBlock.Status 'BLOCKED' 'MultiTaskPolicy Block stops run'
+    Assert-Equal $rBlock.ReasonCode 'MULTIPLE_UNFINISHED_TASKS_AMBIGUOUS' 'MultiTaskPolicy Block reason'
+    Assert-Equal $mBlock.State.SwitchCalls 0 'MultiTaskPolicy Block does not switch'
+
+    $mLatest = New-DefaultMocks -ActivePct 5
+    $resumedIds = [Collections.Generic.List[string]]::new()
+    $rLatest = Invoke-AutoSwitchAndRestartCore -Apply -UnattendedAutoSwitch -AutoContinueTasks -MultiTaskPolicy 'ResumeLatest' -LatchFilePath (New-TempLatch) `
+        -ClockProvider $mLatest.ClockProvider -ActiveQuotaProvider $mLatest.ActiveQuotaProvider -CandidateMapProvider $mLatest.CandidateMapProvider `
+        -CodexTreeProvider $mLatest.CodexTreeProvider -ConfirmProvider $mLatest.ConfirmProvider -PreSwitchVerifyProvider $mLatest.PreSwitchVerifyProvider `
+        -SwitchInvokeProvider $mLatest.SwitchInvokeProvider -PostSwitchVerifyProvider $mLatest.PostSwitchVerifyProvider -CodexRestartProvider $mLatest.CodexRestartProvider `
+        -PreRestartTaskProvider ({ return [pscustomobject]@{ UnfinishedTasks = @($mt1, $mt2) } }.GetNewClosure()) `
+        -TaskContinuationProvider ({ param($tasks, $rd) foreach ($tk in @($tasks)) { $resumedIds.Add([string]$tk.ThreadId) }; return [pscustomobject]@{ Status = 'CONTINUATION_VERIFIED'; ReasonCode = 'OK'; ResumedCount = @($tasks).Count; SessionContinuationVerified = $true; Detail = 'ok' } }.GetNewClosure())
+    Assert-Equal $rLatest.Status 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' 'MultiTaskPolicy ResumeLatest completes pipeline'
+    Assert-Equal $resumedIds.Count 1 'MultiTaskPolicy ResumeLatest resumes exactly 1 task'
+    Assert-Equal $resumedIds[0] 'tid-latest' 'MultiTaskPolicy ResumeLatest picks newest task'
+
     Write-Output "ALL $($script:PassedAssertions) AUTO-SWITCH-AND-RESTART PIPELINE OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CC SWITCH OR CODEX TOUCHED)."
     exit 0
 } finally {

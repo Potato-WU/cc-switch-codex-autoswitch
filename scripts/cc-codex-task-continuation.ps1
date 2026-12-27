@@ -93,23 +93,43 @@ function Read-RolloutFirstLineAndTailLines {
         $startPos = [Math]::Max(0L,$fileLen-$TailBytes)
         $partial = $false
         if ($startPos -gt 0) { $fs.Position=$startPos-1; $partial=$fs.ReadByte() -ne 10 }
-        $fs.Position=$startPos
-        $srTail = [System.IO.StreamReader]::new($fs,[Text.Encoding]::UTF8,$false,16384,$true)
-        if ($partial) { [void]$srTail.ReadLine() }
+        $take = [int]($fileLen - $startPos)
         $lines = [Collections.Generic.List[string]]::new()
-        while ($null -ne ($line = $srTail.ReadLine())) {
-            if ($line.Length -eq 0) { continue }
-            if ($line.Contains('"event_msg"') -or $line.Contains('"turn_context"')) {
-                if ($line.Contains('"task_started"') -or $line.Contains('"task_complete"') -or
-                    $line.Contains('"turn_aborted"') -or $line.Contains('"turn_context"') -or $line.Contains('"error"')) {
-                    $lines.Add($line)
-                    continue
+        if ($take -gt 0) {
+            $buf = [byte[]]::new($take)
+            $fs.Position = $startPos
+            $readTotal = 0
+            while ($readTotal -lt $take) {
+                $got = $fs.Read($buf, $readTotal, ($take - $readTotal))
+                if ($got -le 0) { throw 'ROLLOUT_CHANGED_DURING_READ' }
+                $readTotal += $got
+            }
+            $sliceStart = 0
+            if ($partial) {
+                $nlIdx = [Array]::IndexOf($buf, [byte]10)
+                if ($nlIdx -lt 0 -or ($nlIdx + 1) -ge $take) {
+                    $sliceStart = $take
+                } else {
+                    $sliceStart = $nlIdx + 1
                 }
             }
-            if ($line -match '^\s*\{\s*"timestamp"\s*:\s*"([^"]{1,64})"') { $lines.Add('{"timestamp":"' + $Matches[1] + '"}') }
+            if ($sliceStart -lt $take) {
+                $txt = [Text.Encoding]::UTF8.GetString($buf, $sliceStart, ($take - $sliceStart))
+                foreach ($rawLine in $txt.Split([char]10)) {
+                    $line = $rawLine.TrimEnd([char]13)
+                    if ($line.Length -eq 0) { continue }
+                    if ($line.Contains('"event_msg"') -or $line.Contains('"turn_context"')) {
+                        if ($line.Contains('"task_started"') -or $line.Contains('"task_complete"') -or
+                            $line.Contains('"turn_aborted"') -or $line.Contains('"turn_context"') -or $line.Contains('"error"')) {
+                            $lines.Add($line)
+                            continue
+                        }
+                    }
+                    if ($line -match '^\s*\{\s*"timestamp"\s*:\s*"([^"]{1,64})"') { $lines.Add('{"timestamp":"' + $Matches[1] + '"}') }
+                }
+            }
         }
-        $srTail.Dispose()
-        if ($fs.Length -ne $fileLen) { throw 'ROLLOUT_CHANGED_DURING_READ' }
+        if ($fs.Length -lt $fileLen) { throw 'ROLLOUT_CHANGED_DURING_READ' }
 
         return [pscustomobject]@{
             FileLength = $fileLen
@@ -124,7 +144,9 @@ function Read-RolloutFirstLineAndTailLines {
 function Get-CodexRolloutLifecycleState {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
-        [int[]]$TailWindowsBytes = @(524288, 2097152, 8388608, 33554432, 67108864)
+        [int[]]$TailWindowsBytes = @(524288, 2097152, 8388608, 33554432, 67108864),
+        [int]$MaxTransientRetries = 3,
+        [int]$RetryDelayMs = 100
     )
 
     if (-not (Test-Path -LiteralPath $FilePath)) {
@@ -153,7 +175,20 @@ function Get-CodexRolloutLifecycleState {
     $approvalPolicy = ''
 
     foreach ($winBytes in $TailWindowsBytes) {
-        $raw = Read-RolloutFirstLineAndTailLines -FilePath $FilePath -TailBytes $winBytes
+        $raw = $null
+        for ($attempt = 0; $attempt -le $MaxTransientRetries; $attempt++) {
+            try {
+                $raw = Read-RolloutFirstLineAndTailLines -FilePath $FilePath -TailBytes $winBytes
+                break
+            } catch {
+                $isTransient = ($_.Exception.Message -cin @('ROLLOUT_PARTIAL_LINE', 'ROLLOUT_CHANGED_DURING_READ')) -or ($_.Exception -is [System.IO.IOException])
+                if ($isTransient -and $attempt -lt $MaxTransientRetries) {
+                    Start-Sleep -Milliseconds $RetryDelayMs
+                    continue
+                }
+                throw
+            }
+        }
         $fileLen = [long]$raw.FileLength
 
         if ($threadId -eq '' -and (-not [string]::IsNullOrWhiteSpace($raw.FirstLine))) {
@@ -832,7 +867,28 @@ function Test-DesktopThreadTitleMatches {
     # Allow UI ellipsis truncation only when shared prefix is substantial (>= 10 chars)
     if ($act.EndsWith('...') -or $act.EndsWith([string][char]0x2026)) {
         $prefix = $act.TrimEnd('.', [char]0x2026).Trim()
-        return $prefix.Length -ge 10 -and $exp.StartsWith($prefix,[StringComparison]::Ordinal)
+        if ($prefix.Length -ge 10 -and $exp.StartsWith($prefix,[StringComparison]::Ordinal)) {
+            return $true
+        }
+    }
+
+    # Normalize Markdown inline-code backticks (stripped by Codex Desktop toolbar rendering) and whitespace
+    $expPlain = (($exp -replace '`', '') -replace '\s+', ' ').Trim()
+    $actPlain = (($act -replace '`', '') -replace '\s+', ' ').Trim()
+    if ($actPlain -ceq $expPlain) { return $true }
+
+    $actTrunc = $actPlain.EndsWith('...') -or $actPlain.EndsWith([string][char]0x2026)
+    $expTrunc = $expPlain.EndsWith('...') -or $expPlain.EndsWith([string][char]0x2026)
+    $actP = $actPlain.TrimEnd('.', [char]0x2026).Trim()
+    $expP = $expPlain.TrimEnd('.', [char]0x2026).Trim()
+
+    if ($actTrunc -and $actP.Length -ge 10 -and $expPlain.StartsWith($actP, [StringComparison]::Ordinal)) {
+        return $true
+    }
+    if ($actTrunc -and $expTrunc -and $actP.Length -ge 10 -and $expP.Length -ge 10) {
+        if ($expP.StartsWith($actP, [StringComparison]::Ordinal) -or $actP.StartsWith($expP, [StringComparison]::Ordinal)) {
+            return $true
+        }
     }
     return $false
 }

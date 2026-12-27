@@ -210,6 +210,16 @@ try {
     $d3F = Test-WatcherShouldTriggerPipeline -Signal $s2A -Config $cfgLe10 -NowUtc $nowUtc -LastTriggerCompletedUtc $null -SeenDedupKeys $seen2 -SwitchMutexBusy $true
     Assert-Equal $d3F.SkipReason 'SWITCH_PIPELINE_ALREADY_RUNNING' '3F: busy switch mutex blocks duplicate trigger'
 
+    # 3G: Failed-precheck short backoff & immediate escalation to USAGE_LIMIT_EXCEEDED
+    $d3G1 = Test-WatcherShouldTriggerPipeline -Signal $s2H -Config $cfgLe10 -NowUtc $nowUtc -LastTriggerCompletedUtc ($nowUtc.AddSeconds(-10)) -SeenDedupKeys $seen2 -LastTriggerOutcome 'FAILED_PRECHECK' -LastTriggerSignalType 'QUOTA_THRESHOLD_REACHED'
+    Assert-True $d3G1.ShouldTrigger '3G1: FAILED_PRECHECK quota signal escalates immediately to USAGE_LIMIT_EXCEEDED'
+    $d3G2 = Test-WatcherShouldTriggerPipeline -Signal $s2A -Config $cfgLe10 -NowUtc $nowUtc -LastTriggerCompletedUtc ($nowUtc.AddSeconds(-5)) -SeenDedupKeys $seen2 -LastTriggerOutcome 'FAILED_PRECHECK' -LastTriggerSignalType 'QUOTA_THRESHOLD_REACHED'
+    Assert-Equal $d3G2.SkipReason 'COOLDOWN_ACTIVE' '3G2: FAILED_PRECHECK same signal respects short backoff'
+    $d3G3 = Test-WatcherShouldTriggerPipeline -Signal $s2A -Config $cfgLe10 -NowUtc $nowUtc -LastTriggerCompletedUtc ($nowUtc.AddSeconds(-20)) -SeenDedupKeys $seen2 -LastTriggerOutcome 'FAILED_PRECHECK' -LastTriggerSignalType 'QUOTA_THRESHOLD_REACHED'
+    Assert-True $d3G3.ShouldTrigger '3G3: FAILED_PRECHECK allows retry after short backoff'
+    $d3G4 = Test-WatcherShouldTriggerPipeline -Signal $s2H -Config $cfgLe10 -NowUtc $nowUtc -LastTriggerCompletedUtc ($nowUtc.AddSeconds(-10)) -SeenDedupKeys $seen2 -LastTriggerOutcome 'SWITCHED' -LastTriggerSignalType 'QUOTA_THRESHOLD_REACHED'
+    Assert-Equal $d3G4.SkipReason 'COOLDOWN_ACTIVE' '3G4: actual SWITCHED outcome keeps full cooldown even on USAGE_LIMIT_EXCEEDED'
+
     # Hardening: invalid settings and summary containment
     foreach ($name in @('WatcherEnabled','RestoreWindowIfMinimized','IncludeAbortedTasks','TriggerOnUsageLimitError')) {
         $invalid = Get-DefaultCcAutoSwitchConfig
