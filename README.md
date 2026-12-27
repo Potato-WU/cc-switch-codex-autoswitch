@@ -2,8 +2,8 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows)](#环境要求)
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell)](#环境要求)
-[![Encoding](https://img.shields.io/badge/Encoding-Pure_ASCII-059669)](#安全红线与设计边界)
-[![Tests](https://img.shields.io/badge/Offline_Tests-456_Passed-10B981)](#自检与离线测试)
+[![Encoding](docs/badge-encoding.svg)](#安全红线与设计边界)
+[![Tests](docs/badge-tests.svg)](#自检与离线测试)
 [![License](https://img.shields.io/badge/License-MIT-64748B)](LICENSE)
 
 一套运行于 **Windows PowerShell 5.1** 的零人工干预自动化工具集，用于监控 **Codex Desktop** 当前账号的 **5 小时额度**，在额度触及自定义阈值或收到官方上限错误时自动完成：
