@@ -44,7 +44,7 @@ if ([bool]$cfg.TriggerOnUsageLimitError) {
     $pArgs += '-BypassQuotaGateOnRecentUsageLimit'
 }
 if ([string]::IsNullOrWhiteSpace($cfg.ContinuationMode) -eq $false -and [string]$cfg.ContinuationMode -cne 'DetectOnly') {
-    $pArgs += @('-AutoContinueTasks', '-ContinuationMode', ([string]$cfg.ContinuationMode), '-MultiTaskPolicy', 'ResumeLatest')
+    $pArgs += @('-AutoContinueTasks', '-ContinuationMode', ([string]$cfg.ContinuationMode), '-MultiTaskPolicy', 'Block')
 }
 if ([bool]$cfg.IncludeAbortedTasks)      { $pArgs += '-IncludeAbortedTasks' }
 if ([bool]$cfg.RestoreWindowIfMinimized) { $pArgs += '-RestoreWindowIfMinimized' }

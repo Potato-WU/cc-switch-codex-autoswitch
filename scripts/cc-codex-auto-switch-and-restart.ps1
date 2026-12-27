@@ -8,13 +8,13 @@
 #      (preserves verbatim full-width/half-width card names; never guesses by short suffix; zero raw email output)
 #   3. Discover exact OpenAI.Codex desktop root process tree & AppX AUMID (strictly isolated from VS Code,
 #      Skydive, Windows sandbox service, and Chrome native host)
-#   4. Default SAFE dry-run unless -Apply is supplied; -Apply requires per-action confirmation bound to exact
-#      live ActiveCard -> TargetCard (interactive YES within TTL, or exact verbatim -ConfirmTargetCard)
+#   4. Without -Apply, live discovery still reads task state and refreshes the UI.
+#      Unattended execution requires exact event targeting or an unambiguous scheduled snapshot.
 #      plus fresh Snapshot 3 pre-switch drift check
 #   5. Persist IN_PROGRESS latch -> single confirmed Invoke via windowfix switch probe (NO retry)
 #      -> post-switch read-only UI verification (target uniquely active, old card inactive)
 #   6. Only after verification, request graceful close of the original instance.
-#      Refuse forced termination. Verify relaunch and app-server readiness.
+#      A forced exit is limited to verified, pinned members. Verify relaunch and app-server readiness.
 #
 # Strict boundaries:
 # - Never modifies production scripts or Windows scheduled tasks.
@@ -91,6 +91,130 @@ function Assert-CcOriginalDesktop($Before,$After) {
         $Before.Aumid -cne $After.Aumid -or $After.TreePids -contains $PID) { throw 'DESKTOP_IDENTITY_CHANGED' }
 }
 
+# Quota notifications do not always have a turn ID. Bind the originating thread
+# and timestamp anyway, and never use the order of the task list as identity.
+function Test-CcTaskEvent {
+    param($Task,[string]$Key,[datetime]$NowUtc,[datetime]$LastSwitch,[string]$Account)
+    if ($null -eq $Task -or !$Task.PSObject.Properties['LastEventTimestampUtc'] -or
+        $Task.LastEventTimestampUtc -isnot [datetime] -or !$Task.UnfinishedTurnId) { return $false }
+    $eventTime = $Task.LastEventTimestampUtc.ToUniversalTime()
+    if ($Key -cmatch '^QT\.([0-9]{15,19})\.([A-F0-9]{64})\z') {
+        $stamp = [datetime]::new([long]$Matches[1],[DateTimeKind]::Utc)
+        $digest = $Matches[2]
+        $turnStartedUtc = if ($Task.PSObject.Properties['LastStartedTsUtc'] -and $Task.LastStartedTsUtc -is [datetime]) {
+            $Task.LastStartedTsUtc.ToUniversalTime()
+        } else {
+            $eventTime
+        }
+        if ($turnStartedUtc -gt $stamp -or $eventTime -gt $NowUtc -or $stamp -gt $NowUtc -or $stamp -le $LastSwitch -or
+            ($NowUtc - $stamp).TotalSeconds -gt 120) { return $false }
+        return ($digest -ceq (Get-CcLimitEventKey $Task.ThreadId 'QT:' $stamp) -or
+            $digest -ceq (Get-CcLimitEventKey $Task.ThreadId ('QT:' + $Task.UnfinishedTurnId) $stamp))
+    }
+    if ($Key -cnotmatch '^[A-F0-9]{64}\z' -or $Task.State -cne 'FAILED_USAGE_LIMIT' -or
+        $eventTime -le $LastSwitch -or $eventTime -gt $NowUtc -or ($NowUtc - $eventTime).TotalSeconds -gt 120) { return $false }
+    if ($Task.PSObject.Properties['LimitAccountHash'] -and $Task.LimitAccountHash -and
+        $Task.LimitAccountHash -cne $Account) { return $false }
+    return $Key -ceq (Get-CcLimitEventKey $Task.ThreadId $Task.UnfinishedTurnId $eventTime)
+}
+
+function Read-CcTaskSnapshot([scriptblock]$Provider) {
+    if ($null -eq $Provider) { throw 'TASK_SCAN_FAILED' }
+    $snapshot = & $Provider
+    if ($null -eq $snapshot) { throw 'TASK_SCAN_FAILED' }
+    if ($snapshot.PSObject.Properties['Status'] -and $snapshot.Status -cne 'OK') { throw 'TASK_SCAN_FAILED' }
+    if ($snapshot.PSObject.Properties['UnfinishedTasks']) {
+        if ($null -eq $snapshot.UnfinishedTasks) { throw 'TASK_SCAN_FAILED' }
+        return $snapshot.UnfinishedTasks
+    }
+    return $snapshot
+}
+
+function Copy-CcTaskPin($Task) {
+    $uuid = [guid]::Empty
+    if ($null -eq $Task -or ![guid]::TryParseExact([string]$Task.ThreadId,'D',[ref]$uuid) -or $uuid -eq [guid]::Empty -or
+        [string]::IsNullOrWhiteSpace([string]$Task.UnfinishedTurnId) -or
+        [string]::IsNullOrWhiteSpace([string]$Task.RolloutPath) -or
+        $Task.State -cnotin @('IN_PROGRESS','FAILED_USAGE_LIMIT','ABORTED_OR_ERROR')) { throw 'INVALID_TASK_IDENTITY' }
+    # Snapshot primitives now. A provider may reuse a mutable object on its next scan.
+    return $Task.PSObject.Copy()
+}
+
+function Confirm-CcTaskPins {
+    param([object[]]$Pins,[object[]]$Current,[bool]$SkipContinuation=$false)
+    if ($SkipContinuation) { return }
+    if ($Pins.Count -eq 0 -and $Current.Count -ne 0) { throw 'TASK_TARGET_CHANGED' }
+    foreach ($pin in $Pins) {
+        $sameThread = @($Current | Where-Object { $_.ThreadId -ieq $pin.ThreadId })
+        if ($sameThread.Count -ne 1) { throw 'TASK_TARGET_CHANGED' }
+        $candidate = $sameThread[0]
+        if (![string]::Equals($candidate.UnfinishedTurnId,$pin.UnfinishedTurnId,[StringComparison]::Ordinal) -or
+            ![string]::Equals($candidate.RolloutPath,$pin.RolloutPath,[StringComparison]::OrdinalIgnoreCase) -or
+            ($pin.PSObject.Properties['FileLength'] -and $candidate.FileLength -lt $pin.FileLength)) {
+            throw 'TASK_TARGET_CHANGED'
+        }
+        if ($candidate.State -ceq $pin.State) {
+            if ($pin.PSObject.Properties['LastEventTimestampUtc'] -and $candidate.LastEventTimestampUtc -ne $pin.LastEventTimestampUtc) {
+                throw 'TASK_TARGET_CHANGED'
+            }
+        } elseif ($pin.State -ceq 'IN_PROGRESS' -and $candidate.State -ceq 'FAILED_USAGE_LIMIT') {
+            if ($pin.PSObject.Properties['LastStartedTsUtc'] -and $pin.LastStartedTsUtc -is [datetime]) {
+                if (!$candidate.PSObject.Properties['LastStartedTsUtc'] -or $candidate.LastStartedTsUtc -ne $pin.LastStartedTsUtc) {
+                    throw 'TASK_TARGET_CHANGED'
+                }
+            }
+            if ($pin.PSObject.Properties['LastEventTimestampUtc'] -and $pin.LastEventTimestampUtc -is [datetime]) {
+                if (!$candidate.PSObject.Properties['LastEventTimestampUtc'] -or $candidate.LastEventTimestampUtc -lt $pin.LastEventTimestampUtc) {
+                    throw 'TASK_TARGET_CHANGED'
+                }
+            }
+        } else {
+            throw 'TASK_TARGET_CHANGED'
+        }
+        if ($pin.PSObject.Properties['LimitAccountHash'] -and -not [string]::IsNullOrWhiteSpace([string]$pin.LimitAccountHash) -and
+            (!$candidate.PSObject.Properties['LimitAccountHash'] -or $candidate.LimitAccountHash -cne $pin.LimitAccountHash)) {
+            throw 'TASK_TARGET_CHANGED'
+        }
+        Copy-CcTaskPin $candidate
+    }
+}
+
+function Test-CcExactCimTimestampMatch {
+    param(
+        [AllowNull()][Nullable[datetime]]$ProcessStartTimeUtc,
+        [AllowNull()][Nullable[datetime]]$ExpectedCreatedUtc
+    )
+    if ($null -eq $ProcessStartTimeUtc -or $null -eq $ExpectedCreatedUtc) { return $false }
+    # CIM truncates creation timestamps. Compare the same UTC microsecond/millisecond, never a +/- time window.
+    $actual = ([datetime]$ProcessStartTimeUtc).ToUniversalTime().Ticks
+    $recorded = ([datetime]$ExpectedCreatedUtc).ToUniversalTime().Ticks
+    $precision = if (($recorded % 10000) -eq 0) { 10000L } else { 10L }
+    return ($actual - ($actual % $precision)) -eq ($recorded - ($recorded % $precision))
+}
+
+function Test-CcSystemConsoleHostPath {
+    param([AllowNull()][string]$ProcessPath)
+    if ([string]::IsNullOrWhiteSpace($ProcessPath) -or $ProcessPath.Contains('..')) { return $false }
+    $sysConhost = [System.IO.Path]::Combine([System.Environment]::GetFolderPath('System'), 'conhost.exe')
+    return [string]::Equals($ProcessPath.Trim(), $sysConhost, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-CcAllowedAuxRuntimePath {
+    param(
+        [AllowNull()][string]$ProcessPath,
+        [AllowNull()][string]$ExpectedInstallLocation
+    )
+    if ([string]::IsNullOrWhiteSpace($ProcessPath) -or [string]::IsNullOrWhiteSpace($ExpectedInstallLocation)) { return $false }
+    if ($ProcessPath.Contains('..') -or $ExpectedInstallLocation.Contains('..')) { return $false }
+    if (($ProcessPath -split '[\\/]') -contains '..') { return $false }
+    $appsRoot = Split-Path -Parent ($ExpectedInstallLocation.TrimEnd('\'))
+    if ([string]::IsNullOrWhiteSpace($appsRoot)) { return $false }
+    $rootPrefix = $appsRoot.TrimEnd('\') + '\'
+    if (-not $ProcessPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $relTail = $ProcessPath.Substring($rootPrefix.Length)
+    return ($relTail -match '(?i)^OpenAI\.CodexPrimaryRuntime[._][A-Za-z0-9._-]+\\')
+}
+
 function Test-CcPinnedDesktopProcessIdentity {
     param(
         [Parameter(Mandatory = $true)][int]$ProcessId,
@@ -98,19 +222,23 @@ function Test-CcPinnedDesktopProcessIdentity {
         [Parameter(Mandatory = $true)][int]$ProcessSessionId,
         [AllowNull()][Nullable[datetime]]$ProcessStartTimeUtc,
         [Parameter(Mandatory = $true)][string]$ExpectedInstallLocation,
+        [AllowNull()][string]$ExpectedProcessPath,
         [Parameter(Mandatory = $true)][int]$ExpectedSessionId,
         [AllowNull()][Nullable[datetime]]$ExpectedCreatedUtc,
-        [AllowEmptyCollection()][int[]]$ProtectedPids = @()
+        [AllowEmptyCollection()][int[]]$ProtectedPids = @(),
+        [switch]$AllowAuxRuntimeChild
     )
     if ($ProcessId -le 0 -or $ProcessId -eq $PID) { return $false }
     if ($ProtectedPids -contains $ProcessId) { return $false }
     if ($ProcessSessionId -ne $ExpectedSessionId) { return $false }
-    if ([string]::IsNullOrWhiteSpace($ProcessPath) -or [string]::IsNullOrWhiteSpace($ExpectedInstallLocation)) { return $false }
-    $instPrefix = $ExpectedInstallLocation.TrimEnd('\') + '\'
-    if (-not $ProcessPath.StartsWith($instPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
-    if ($null -eq $ProcessStartTimeUtc -or $null -eq $ExpectedCreatedUtc) { return $false }
-    if ([Math]::Abs(([datetime]$ProcessStartTimeUtc - [datetime]$ExpectedCreatedUtc).TotalMilliseconds) -gt 2000) { return $false }
-    return $true
+    if ([string]::IsNullOrWhiteSpace($ProcessPath) -or [string]::IsNullOrWhiteSpace($ExpectedInstallLocation) -or
+        [string]::IsNullOrWhiteSpace($ExpectedProcessPath)) { return $false }
+    $instPrefix = $ExpectedInstallLocation.TrimEnd('\') + '\app\'
+    $inAppDir = $ProcessPath.StartsWith($instPrefix, [StringComparison]::OrdinalIgnoreCase)
+    $inAuxDir = $AllowAuxRuntimeChild -and (Test-CcAllowedAuxRuntimePath -ProcessPath $ProcessPath -ExpectedInstallLocation $ExpectedInstallLocation)
+    if ((-not $inAppDir -and -not $inAuxDir) -or
+        ![string]::Equals($ProcessPath,$ExpectedProcessPath,[StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return (Test-CcExactCimTimestampMatch -ProcessStartTimeUtc $ProcessStartTimeUtc -ExpectedCreatedUtc $ExpectedCreatedUtc)
 }
 
 function Test-QuotaTriggersSwitch {
@@ -319,11 +447,13 @@ function Resolve-CodexDesktopTargetTree {
     }
 
     $treeCreatedMap = @{}
+    $treePaths = @{}
     foreach ($p in @($AllProcesses)) {
         if ($null -eq $p) { continue }
         $pidInt = [int]$p.ProcessId
         if ($treeSet.Contains($pidInt) -and $p.PSObject.Properties['CreationDate'] -and $p.CreationDate) {
             $treeCreatedMap[$pidInt] = ([datetime]$p.CreationDate).ToUniversalTime()
+            $treePaths[$pidInt] = [string]$p.ExecutablePath
         }
     }
 
@@ -335,6 +465,7 @@ function Resolve-CodexDesktopTargetTree {
         Aumid             = $ExpectedAumid
         TreePids          = @($treeSet | Sort-Object)
         TreeCreatedUtcMap = $treeCreatedMap
+        TreePaths         = $treePaths
         ProtectedPids     = $protectedArr
     }
 }
@@ -440,7 +571,8 @@ function Invoke-AutoSwitchAndRestartCore {
             -Detail ("Persistent safety latch is active (status=$($latch.Status), reason=$($latch.ReasonCode), detail=$($latch.Detail)). Inspect real state and pass -ClearLatch before retrying.") `
             -LatchActive $true
     }
-    if ($ContinuationMode -cnotin @('DesktopUiResume','ExecResume','QueueResume') -or $QuotaThresholdOperator -cnotin @('LessThan','LessThanOrEqual')) { throw 'INVALID_MODE_OR_OPERATOR' }
+    if ($ContinuationMode -cnotin @('DesktopUiResume','ExecResume') -or $QuotaThresholdOperator -cnotin @('LessThan','LessThanOrEqual') -or
+        $MultiTaskPolicy -cnotin @('Block','ResumeLatest','SwitchOnly')) { throw 'INVALID_MODE_OR_OPERATOR' }
     $guardPath = $LatchFilePath + '.guard'
     $lastSwitch = [datetime]::MinValue
     if (Test-Path -LiteralPath $guardPath) {
@@ -473,6 +605,7 @@ function Invoke-AutoSwitchAndRestartCore {
 
     $quotaTriggered = Test-QuotaTriggersSwitch -RemainingPercent $activePct -ThresholdPercent $QuotaThresholdPercent -Operator $QuotaThresholdOperator
     $usageLimitOverrideActive = $false
+    $targetKey = $TriggerEventKey
     if ((-not $quotaTriggered) -and (-not $ForceCheck) -and $BypassQuotaGateOnRecentUsageLimit -and $null -ne $PreRestartTaskProvider) {
         try {
             $checkNowUtc = ([datetime](& $ClockProvider)).ToUniversalTime()
@@ -480,7 +613,11 @@ function Invoke-AutoSwitchAndRestartCore {
             $ulTasks = if ($null -ne $ulSnap -and $null -ne $ulSnap.PSObject.Properties['UnfinishedTasks']) { @($ulSnap.UnfinishedTasks) } elseif ($null -ne $ulSnap) { @($ulSnap) } else { @() }
             $eligible = @($ulTasks | Where-Object { (Test-CcRecentLimit $_ $activeCheck.ActiveAccountSha256Prefix $checkNowUtc $lastSwitch) -and
                 (!$TriggerEventKey -or $TriggerEventKey -ceq (Get-CcLimitEventKey $_.ThreadId $_.UnfinishedTurnId $_.LastEventTimestampUtc)) })
-            if ($eligible.Count -eq 1) { $usageLimitOverrideActive = $true; $limitEvent = $eligible[0] }
+            if ($eligible.Count -eq 1) {
+                $limitEvent = $eligible[0].PSObject.Copy()
+                $targetKey = Get-CcLimitEventKey $limitEvent.ThreadId $limitEvent.UnfinishedTurnId $limitEvent.LastEventTimestampUtc
+                $usageLimitOverrideActive = $true
+            }
         } catch {}
     }
 
@@ -568,31 +705,43 @@ function Invoke-AutoSwitchAndRestartCore {
         }
     }
 
-    # 3B. Pre-Restart Unfinished Codex Desktop Task Snapshot (read-only)
+    # Resolve once before confirmation. Never select a substitute on a later scan.
     $preRestartTasks = @()
     $preTaskIdsStr = ''
-    if ($null -ne $PreRestartTaskProvider) {
+    $skipContinuation = $false
+    if ($null -ne $PreRestartTaskProvider -or $AutoContinueTasks) {
         try {
-            $taskSnap = & $PreRestartTaskProvider
-            if ($null -ne $taskSnap -and $null -ne $taskSnap.PSObject.Properties['UnfinishedTasks']) {
-                $preRestartTasks = @($taskSnap.UnfinishedTasks)
-            } elseif ($null -ne $taskSnap) {
-                $preRestartTasks = @($taskSnap)
+            $allTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider)
+            $selected = $allTasks
+            if ($AutoContinueTasks) {
+                if ($targetKey) {
+                    if ($targetKey -cmatch '^QT\.' -and (-not $usageLimitOverrideActive) -and $allTasks.Count -eq 0) {
+                        $selected = @()
+                    } else {
+                        $selected = @($allTasks | Where-Object {
+                            Test-CcTaskEvent $_ $targetKey $quotaAt $lastSwitch $activeCheck.ActiveAccountSha256Prefix
+                        })
+                        if ($selected.Count -ne 1) {
+                            return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_TARGET_UNPROVEN -Detail 'No unique original event target.'
+                        }
+                    }
+                } elseif ($MultiTaskPolicy -ceq 'ResumeLatest' -and $allTasks.Count -gt 0) {
+                    # Older running watchers have no source binding for threshold notifications.
+                    return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_IDENTITY_REQUIRED -Detail 'Legacy caller did not bind the event. No latest-task fallback.'
+                } elseif ($allTasks.Count -gt 1 -and (!$AllowMultipleTasks -or $UnattendedAutoSwitch)) {
+                    if ($MultiTaskPolicy -ceq 'SwitchOnly') { $skipContinuation = $true; $selected = @() }
+                    else {
+                        return New-PipelineResult -Status BLOCKED -ReasonCode MULTIPLE_UNFINISHED_TASKS_AMBIGUOUS -Detail 'No unique task. No automatic selection.'
+                    }
+                }
+                $preRestartTasks = @($selected | ForEach-Object { Copy-CcTaskPin $_ })
+                if (@($preRestartTasks | ForEach-Object { $_.ThreadId } | Sort-Object -Unique).Count -ne $preRestartTasks.Count) { throw 'DUPLICATE_TASK' }
+            } else {
+                $preRestartTasks = @($selected)
             }
             $preTaskIdsStr = (@($preRestartTasks | ForEach-Object { [string]$_.ThreadId }) -join ',')
         } catch {
             if ($AutoContinueTasks) { return New-PipelineResult -Status BLOCKED -ReasonCode TASK_SCAN_FAILED -Detail 'Task snapshot failed.' }
-        }
-    }
-    if ($AutoContinueTasks -and $preRestartTasks.Count -gt 1 -and !$AllowMultipleTasks) {
-        if ($MultiTaskPolicy -ceq 'ResumeLatest') {
-            $preRestartTasks = @($preRestartTasks[0])
-            $preTaskIdsStr = [string]$preRestartTasks[0].ThreadId
-        } elseif ($MultiTaskPolicy -ceq 'SwitchOnly') {
-            $preRestartTasks = @()
-            $preTaskIdsStr = ''
-        } else {
-            return New-PipelineResult -Status BLOCKED -ReasonCode MULTIPLE_UNFINISHED_TASKS_AMBIGUOUS -Detail 'Resolve multiple unfinished tasks before switching.'
         }
     }
     # 4. Safe Dry-Run exit when -Apply is NOT set
@@ -746,6 +895,24 @@ function Invoke-AutoSwitchAndRestartCore {
             -CodexOldTreeCount $oldTreeCount `
             -CodexAumid $aumid
     }
+    if ($AutoContinueTasks -or $usageLimitOverrideActive) {
+        try {
+            $currentTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider)
+            if ($AutoContinueTasks) {
+                $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation)
+            }
+            if ($targetKey -and ($preRestartTasks.Count -gt 0 -or $usageLimitOverrideActive)) {
+                $checkTime = ([datetime](& $ClockProvider)).ToUniversalTime()
+                $matching = @($currentTasks | Where-Object {
+                    Test-CcTaskEvent $_ $targetKey $checkTime $lastSwitch $activeCheck.ActiveAccountSha256Prefix
+                })
+                if ($matching.Count -ne 1 -or ($usageLimitOverrideActive -and
+                    !(Test-CcRecentLimit $matching[0] $activeCheck.ActiveAccountSha256Prefix $checkTime $lastSwitch))) { throw 'TRIGGER_TARGET_CHANGED' }
+            }
+        } catch {
+            return New-PipelineResult -Status ABORTED -ReasonCode TASK_TARGET_CHANGED -Detail 'Original task changed before switch.'
+        }
+    }
     $beforeInvoke = ([datetime](& $ClockProvider)).ToUniversalTime()
     if ($beforeInvoke -lt $quotaAt -or ($beforeInvoke - $quotaAt).TotalSeconds -gt $MaxPreSwitchAgeSec -or
         ($usageLimitOverrideActive -and !(Test-CcRecentLimit $limitEvent $activeCheck.ActiveAccountSha256Prefix $beforeInvoke $lastSwitch))) {
@@ -878,30 +1045,15 @@ function Invoke-AutoSwitchAndRestartCore {
             -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $false -RestartVerified $false -LatchActive $false
     }
 
-    # Re-capture freshest unfinished Codex Desktop task list right before stopping Codex Desktop
-    if ($null -ne $PreRestartTaskProvider) {
+    # The card has already switched. On drift preserve the latch and do not close the desktop.
+    if ($AutoContinueTasks) {
         try {
-            $freshTaskSnap = & $PreRestartTaskProvider
-            if ($null -ne $freshTaskSnap -and $null -ne $freshTaskSnap.PSObject.Properties['UnfinishedTasks']) {
-                $preRestartTasks = @($freshTaskSnap.UnfinishedTasks)
-            } elseif ($null -ne $freshTaskSnap) {
-                $preRestartTasks = @($freshTaskSnap)
-            }
-            $preTaskIdsStr = (@($preRestartTasks | ForEach-Object { [string]$_.ThreadId }) -join ',')
-            if ($AutoContinueTasks -and $preRestartTasks.Count -gt 1 -and !$AllowMultipleTasks) {
-                if ($MultiTaskPolicy -ceq 'ResumeLatest') {
-                    $preRestartTasks = @($preRestartTasks[0])
-                    $preTaskIdsStr = [string]$preRestartTasks[0].ThreadId
-                } elseif ($MultiTaskPolicy -ceq 'SwitchOnly') {
-                    $preRestartTasks = @()
-                    $preTaskIdsStr = ''
-                } else {
-                    throw 'AMBIGUOUS_TASKS'
-                }
-            }
+            $currentTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider)
+            $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation)
         } catch {
-            Write-AutoSwitchLatchFile $LatchFilePath 'LOCKED_TASK_SCAN' 'TASK_SCAN_FAILED'
-            return New-PipelineResult -Status UNKNOWN_LOCKED -ReasonCode TASK_SCAN_FAILED -Detail 'Cannot verify unfinished tasks, restart stopped.' -LatchActive $true
+            Write-AutoSwitchLatchFile $LatchFilePath 'LOCKED_TASK_SCAN' 'TASK_TARGET_CHANGED'
+            return New-PipelineResult -Status UNKNOWN_LOCKED -ReasonCode TASK_TARGET_CHANGED -Detail 'Switch verified. Original turn changed or unavailable. Restart stopped.' `
+                -SwitchInvoked $true -PostSwitchUiVerified $true -LatchActive $true
         }
     }
 
@@ -912,8 +1064,7 @@ function Invoke-AutoSwitchAndRestartCore {
         -TargetCardName ([string]$mapped.CardName) `
         -TargetAccountHash ([string]$mapped.AccountSha256Prefix)
 
-    # ExecResume runs BEFORE relaunching Codex Desktop (zero thread-writer-lock conflict);
-    # DesktopUiResume runs AFTER relaunching Codex Desktop (injects natively into ProseMirror composer, zero CLI lock).
+    # ExecResume must complete before relaunch. DesktopUiResume uses live UI identity afterwards.
     $earlyCb = if ($AutoContinueTasks -and $null -ne $TaskContinuationProvider -and $preRestartTasks.Count -gt 0 -and $ContinuationMode -ceq 'ExecResume') { $TaskContinuationProvider } else { $null }
     $restartRes = $null
     try {
@@ -1566,84 +1717,82 @@ try {
         $treePids = @($liveTree.TreePids)
         $protPids = @($liveTree.ProtectedPids)
         $curSessId = [Diagnostics.Process]::GetCurrentProcess().SessionId
-        $createdMap = if ($liveTree.PSObject.Properties['TreeCreatedUtcMap'] -and $null -ne $liveTree.TreeCreatedUtcMap) { $liveTree.TreeCreatedUtcMap } else { @{} }
-
-        $rootProc = Get-Process -Id $rootPid -ErrorAction Stop
+        # Pin every surviving member before the first close. Never reacquire a PID to terminate it.
+        $pinned = @{}
+        $passiveConhosts = @{}
         try {
-            # Pin the root process handle and verify exact identity (path, creation time, session) before closing.
-            [void]$rootProc.Handle
-            $rootOk = (Test-CcPinnedDesktopProcessIdentity `
-                -ProcessId $rootProc.Id `
-                -ProcessPath $rootProc.Path `
-                -ProcessSessionId $rootProc.SessionId `
-                -ProcessStartTimeUtc $rootProc.StartTime.ToUniversalTime() `
-                -ExpectedInstallLocation $pkgInfo.InstallLocation `
-                -ExpectedSessionId $curSessId `
-                -ExpectedCreatedUtc $liveTree.CreatedUtc `
-                -ProtectedPids $protPids) -and ($rootProc.Path -ieq $liveTree.ExpectedExe)
-            if (-not $rootOk -or $rootProc.HasExited) { throw 'DESKTOP_IDENTITY_CHANGED' }
-
-            # Step 10A-1: Graceful close attempt first (wait 3s)
-            [void]$rootProc.CloseMainWindow()
-            if (-not $rootProc.WaitForExit(3000)) {
-                # Step 10A-2: Electron OpenAI.Codex on Windows does not exit on WM_CLOSE;
-                # terminate ONLY the already-pinned, identity-verified root handle and verified Desktop tree children.
-                if (-not $rootProc.HasExited) {
-                    $rootProc.Kill()
-                    [void]$rootProc.WaitForExit(4000)
+            foreach ($tp in $treePids) {
+                $proc = Get-Process -Id $tp -ErrorAction SilentlyContinue
+                if ($null -eq $proc) {
+                    if ($tp -eq $rootPid) { throw 'DESKTOP_IDENTITY_CHANGED' }
+                    continue
+                }
+                [void]$proc.Handle
+                if (!$liveTree.TreePaths.ContainsKey($tp) -or !$liveTree.TreeCreatedUtcMap.ContainsKey($tp)) {
+                    $proc.Dispose()
+                    throw 'MISSING_PROCESS_IDENTITY'
+                }
+                if ($tp -ne $rootPid -and (Test-CcSystemConsoleHostPath $liveTree.TreePaths[$tp])) {
+                    $passiveConhosts[$tp] = $proc
+                    $conhostOk = ($proc.Id -eq $tp) -and ($proc.Id -ne $PID) -and ($protPids -notcontains $tp) -and
+                        ($proc.SessionId -eq $curSessId) -and
+                        [string]::Equals($proc.Path, $liveTree.TreePaths[$tp], [StringComparison]::OrdinalIgnoreCase) -and
+                        (Test-CcExactCimTimestampMatch -ProcessStartTimeUtc $proc.StartTime.ToUniversalTime() -ExpectedCreatedUtc $liveTree.TreeCreatedUtcMap[$tp])
+                    if (!$conhostOk) { throw 'DESKTOP_MEMBER_IDENTITY_CHANGED' }
+                } else {
+                    $pinned[$tp] = $proc
+                    $verified = Test-CcPinnedDesktopProcessIdentity `
+                        -ProcessId $proc.Id -ProcessPath $proc.Path -ExpectedProcessPath $liveTree.TreePaths[$tp] `
+                        -ProcessSessionId $proc.SessionId -ProcessStartTimeUtc $proc.StartTime.ToUniversalTime() `
+                        -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedSessionId $curSessId `
+                        -ExpectedCreatedUtc $liveTree.TreeCreatedUtcMap[$tp] -ProtectedPids $protPids `
+                        -AllowAuxRuntimeChild:($tp -ne $rootPid)
+                    if (!$verified -or $proc.Id -ne $tp) { throw 'DESKTOP_MEMBER_IDENTITY_CHANGED' }
                 }
             }
-        } finally { $rootProc.Dispose() }
-
-        # Stop any remaining pinned, identity-verified child processes of the original Desktop tree (zero blind kills)
-        foreach ($tp in $treePids) {
-            if ($tp -eq $rootPid) { continue }
-            if ($protPids -contains $tp) { continue }
-            $childProc = Get-Process -Id $tp -ErrorAction SilentlyContinue
-            if ($null -eq $childProc) { continue }
-            try {
-                [void]$childProc.Handle
-                if ($childProc.HasExited) { continue }
-                $expChildUtc = if ($createdMap.ContainsKey($tp)) { $createdMap[$tp] } else { $null }
-                $childOk = Test-CcPinnedDesktopProcessIdentity `
-                    -ProcessId $childProc.Id `
-                    -ProcessPath $childProc.Path `
-                    -ProcessSessionId $childProc.SessionId `
-                    -ProcessStartTimeUtc $childProc.StartTime.ToUniversalTime() `
-                    -ExpectedInstallLocation $pkgInfo.InstallLocation `
-                    -ExpectedSessionId $curSessId `
-                    -ExpectedCreatedUtc $expChildUtc `
-                    -ProtectedPids $protPids
-                if (-not $childOk) { throw 'DESKTOP_CHILD_IDENTITY_MISMATCH' }
-                $childProc.Kill()
-            } catch {
-                if ($_.Exception.Message -ceq 'DESKTOP_CHILD_IDENTITY_MISMATCH') { throw }
-            } finally { $childProc.Dispose() }
+            $rootProc = $pinned[$rootPid]
+            if (!$rootProc -or $rootProc.HasExited -or $rootProc.Path -ine $liveTree.ExpectedExe) { throw 'DESKTOP_IDENTITY_CHANGED' }
+            if ($rootProc.MainWindowHandle -ne [IntPtr]::Zero) {
+                if (!$rootProc.CloseMainWindow() -and !$rootProc.HasExited) { throw 'DESKTOP_CLOSE_REFUSED' }
+            }
+            if (!$rootProc.WaitForExit(5000) -and !$rootProc.HasExited) {
+                $rootProc.Kill()
+                if (!$rootProc.WaitForExit(4000)) { throw 'LOCKED_RESTART_SURVIVORS' }
+            }
+            foreach ($tp in $pinned.Keys) {
+                if ($tp -eq $rootPid) { continue }
+                $child = $pinned[$tp]
+                if (!$child.HasExited -and !$child.WaitForExit(500)) { $child.Kill() }
+                if (!$child.WaitForExit(4000)) { throw 'LOCKED_RESTART_SURVIVORS' }
+            }
+            if ($passiveConhosts.Count -gt 0) {
+                $conDeadline = [datetime]::UtcNow.AddMilliseconds(3000)
+                while ([datetime]::UtcNow -lt $conDeadline) {
+                    $anyAlive = $false
+                    foreach ($cp in $passiveConhosts.Values) {
+                        if (-not $cp.HasExited) { $anyAlive = $true; break }
+                    }
+                    if (-not $anyAlive) { break }
+                    Start-Sleep -Milliseconds 100
+                }
+            }
+        } finally {
+            foreach ($held in $pinned.Values) { $held.Dispose() }
+            foreach ($held in $passiveConhosts.Values) { $held.Dispose() }
         }
-
-        $deadline = [datetime]::UtcNow.AddSeconds(10)
+        $remaining = @()
+        $survivors = @()
+        $remDeadline = [datetime]::UtcNow.AddMilliseconds(3000)
         do {
-            $alive = @($treePids | Where-Object {
-                $pChk = Get-Process -Id $_ -ErrorAction SilentlyContinue
-                if ($null -eq $pChk) { return $false }
-                try {
-                    $expU = if ($createdMap.ContainsKey($_)) { $createdMap[$_] } else { $null }
-                    return (Test-CcPinnedDesktopProcessIdentity `
-                        -ProcessId $pChk.Id -ProcessPath $pChk.Path -ProcessSessionId $pChk.SessionId `
-                        -ProcessStartTimeUtc $pChk.StartTime.ToUniversalTime() `
-                        -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedSessionId $curSessId `
-                        -ExpectedCreatedUtc $expU -ProtectedPids $protPids)
-                } catch { return $false } finally { $pChk.Dispose() }
+            $remaining = @(Get-CimInstance Win32_Process)
+            $survivors = @($remaining | Where-Object {
+                $_.ExecutablePath -ieq $liveTree.ExpectedExe -or
+                ($treePids -contains [int]$_.ParentProcessId -and $protPids -notcontains [int]$_.ProcessId)
             })
-            if (!$alive.Count) { break }
-            Start-Sleep -Milliseconds 300
-        } while ([datetime]::UtcNow -lt $deadline)
-        if ($alive.Count) { throw 'LOCKED_RESTART_SURVIVORS' }
-        $remaining = @(Get-CimInstance Win32_Process)
-        if (@($remaining | Where-Object {
-            $_.ExecutablePath -ieq $liveTree.ExpectedExe -or
-            ($treePids -contains [int]$_.ParentProcessId -and $protPids -notcontains [int]$_.ProcessId)
-        }).Count) { throw 'DESKTOP_INSTANCE_OR_CHILD_REMAINS' }
+            if (!$survivors.Count) { break }
+            Start-Sleep -Milliseconds 250
+        } while ([datetime]::UtcNow -lt $remDeadline)
+        if ($survivors.Count) { throw 'DESKTOP_INSTANCE_OR_CHILD_REMAINS' }
         $earlyContRes = $null
         if ($null -ne $earlyResumeCallback -and @($preTasksForEarlyResume).Count -gt 0) {
             if (@($remaining | Where-Object { $_.Name -ieq 'codex.exe' -and

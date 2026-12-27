@@ -44,7 +44,7 @@
 - **定向进程树重启**：
   - 严格隔离并保护 VS Code `codex.exe`、Skydive 进程树、`codex-windows-sandbox-service.exe` 与 Chrome 原生宿主。
   - 首先调用 `CloseMainWindow()` 等待 3 秒优雅退出。
-  - 若 Electron 壳进程未自行退出，则逐进程通过 `Test-CcPinnedDesktopProcessIdentity` 校验：`InstallLocation` 路径前缀、`SessionId`、`CreationDate`（误差 ≤ 2s）、非保护 PID 且非当前脚本 PID，确认后仅结束被锁定的句柄。
+  - 若 Electron 壳进程未在 5 秒内自行退出，仅对关闭前已预固定句柄且逐项通过身份校验的成员执行终止：要求 `InstallLocation\app\`（或辅运行时子进程 `OpenAI.CodexPrimaryRuntime*`）、`SessionId`、精确 CIM 创建时间戳（微秒/毫秒截断比对，无 `±2s` 容差）、非保护 PID 且非当前脚本 PID；`System32\conhost.exe` 子进程仅校验身份并被动等待其随宿主自动回收，绝不主动 `Kill`。
   - 退出确认后，通过官方 AppX 入口 `chatgpt-desktop.exe --single-argument codex://threads/<ThreadId>` 单实例拉起，并验证新根 PID、可见 `Chrome_WidgetWin_1` 与子进程 `app-server` 就绪。
 
 ### Layer 4：64 MiB 尾扫与原生无锁续接（`cc-codex-task-continuation.ps1`）
@@ -52,19 +52,19 @@
 - **防重复回执**：在 `.cc-turn-receipts\` 按 `ThreadId + TurnId` 记录已发送/已验证回执，防止重复触发造成多次续接。
 - **桌面端原生续接（`DesktopUiResume`）**：
   1. 向 `Chrome_RenderWidgetHostHWND` 发送 `WM_GETOBJECT`（`0x003D` / `OBJID_CLIENT=-4`）唤醒 DOM UIA 节点树。
-  2. 双重会话绑定：校验新根进程命令行匹配 `codex://threads/<ThreadId>` 且工具栏标题精确等于 `session_index.jsonl` 对应标题（兼容真实桌面端未在 ProseMirror 节点暴露 UUID `AutomationId` 的情况）。
+  2. 双层会话绑定：Tier-1 优先从编辑框与发送按钮各自的 UIA 祖先链解析精确线程 UUID（冲突必拒）；Tier-2 在当前 Desktop 未暴露 UUID（状态为 `NONE`）时，要求**新根进程命令行匹配 `codex://threads/<ThreadId>` + 工具栏标题匹配 + `session_index.jsonl` 同名/截断碰撞唯一性校验通过**。
   3. 聚焦与草稿保护：归一化 `\r\n` 处理空 `ProseMirror-trailingBreak`（`"\n"`）；发现非空草稿立即返回 `DESKTOP_COMPOSER_NOT_EMPTY` 中止；调用 `SetFocus()` 后再次复核输入框为空，再填入并发送 `继续完成任务`。
   4. 闭环验证：持续轮询原 rollout 直到观测到全新 `task_started` / `task_complete` 且 `NewTurnId != OldTurnId`，才写入回执并清除锁存，返回 `SWITCH_RESTART_AND_CONTINUATION_VERIFIED`。
 
-## 3. 离线测试覆盖矩阵（共 456 项断言）
+## 3. 离线测试覆盖矩阵（共 662 项断言）
 
 所有测试仅使用临时目录、内存对象与纯虚构 `.invalid` 数据，可通过 `.\run-tests.ps1` 一键复现：
 
 | 测试套件 | 断言数 | 主要覆盖内容 |
 | --- | ---: | --- |
-| `cc-codex-scheme-c.offline.tests.ps1` | 80 | 配置严格校验与原子写、3 线程并发日志轮转与邮箱脱敏、UTF-8 跨块/截断/重写偏移校验、双信号与周额度忽略、去重/冷却/锁存/互斥、预检失败短退避与 `USAGE_LIMIT_EXCEEDED` 升级、临时目录真实 `FileSystemWatcher`、任务名与 `Principal.UserId` 归属回归 |
-| `cc-codex-auto-switch-and-restart.offline.tests.ps1` | 124 | 额度门闸、`-ForceCheck`、联动候选下限、Dry-Run 默认保护、Snapshot 3 漂移拦截、切卡失败锁存与不重启、定向进程身份隔离、动态模块加载隔离、`MultiTaskPolicy` (`Block` / `ResumeLatest`) |
-| `cc-codex-task-continuation.offline.tests.ps1` | 120 | 64 MiB 尾扫与有界字节读、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、防重回执、深链 UUID 校验、反引号/双省略号工具栏标题兼容、ProseMirror `\r\n` 与聚焦后草稿竞争保护、零隐私泄漏 |
+| `cc-codex-scheme-c.offline.tests.ps1` | 98 | 配置严格校验与原子写、3 线程并发日志轮转与邮箱脱敏、UTF-8 跨块/截断/重写偏移校验、`TriggerEventKey` 监听器→主控契约、双信号与周额度忽略、去重/冷却/锁存/互斥、预检失败短退避与 `USAGE_LIMIT_EXCEEDED` 升级、临时目录真实 `FileSystemWatcher`、任务名与 `Principal.UserId` 归属回归 |
+| `cc-codex-auto-switch-and-restart.offline.tests.ps1` | 241 | 额度门闸、`-ForceCheck`、联动候选下限、Dry-Run 默认保护、Snapshot 3 漂移拦截、切卡失败锁存与不重启、精确 CIM 时间戳与 `CodexPrimaryRuntime`/`conhost.exe` 身份隔离、事件源绑定与 `IN_PROGRESS -> FAILED_USAGE_LIMIT` 同轮次演进、0 任务 `QT.` 安全切号重启、动态模块加载隔离、`MultiTaskPolicy` (`Block` / `ResumeLatest`) |
+| `cc-codex-task-continuation.offline.tests.ps1` | 191 | 64 MiB 尾扫与有界字节读、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、防重回执、双层 UIA/深链 UUID 校验、`session_index.jsonl` 同名与截断标题碰撞拦截、反引号/双省略号工具栏标题兼容、ProseMirror `\r\n` 与聚焦后草稿竞争保护、零隐私泄漏 |
 | `cc-codex-candidate-card-map.readonly.offline.tests.ps1` | 67 | 唯一匹配、全/半角原字面保留、拒绝短后缀猜测、重复与脱敏绑定拒绝、跨快照漂移检测、零邮箱泄漏 |
 | `cc-codex-card-switch-windowfix.probe.offline.tests.ps1` | 65 | Tauri 窗口唯一筛选（0/多窗/IPC 辅助窗/最小化/隐藏/错误页签）与 Codex 卡页状态校验 |
 

@@ -15,7 +15,6 @@ $ErrorActionPreference = 'Stop'
 
 $scriptsDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts'
 if (-not (Test-Path -LiteralPath $scriptsDir)) { $scriptsDir = $PSScriptRoot }
-
 $scriptPath = Join-Path $scriptsDir 'cc-codex-task-continuation.ps1'
 if (-not (Test-Path -LiteralPath $scriptPath)) {
     throw "Continuation script not found: $scriptPath"
@@ -408,6 +407,7 @@ try {
                 ComposerReadOnly    = $false
                 ComposerTextTrimmed = $uiSt6C.Text
                 SendButtonCount     = if ($uiSt6C.Text -ne '') { 1 } else { 0 }
+                SendThreadId = '11111111-1111-1111-1111-111111111111'
                 SendButtonEnabled   = ($uiSt6C.Text -ne '')
             }
         }.GetNewClosure()) `
@@ -425,7 +425,7 @@ try {
                 ThreadId='11111111-1111-1111-1111-111111111111'; ComposerId='editor-1'
                 LockedByOtherApp = $false; ThreadTitle = 'Final Target Thread Title'; ComposerCount = 1
                 ComposerEnabled = $true; ComposerReadOnly = $false; ComposerTextTrimmed = 'user unfinished draft'
-                SendButtonCount = 1; SendButtonEnabled = $true
+                SendButtonCount = 1; SendButtonEnabled = $true; SendThreadId='11111111-1111-1111-1111-111111111111'
             }
         }) `
         -SetComposerText ({ param($t) $uiSt6D.SetCalls++ }.GetNewClosure()) `
@@ -488,6 +488,15 @@ try {
     Assert-True (!(Test-DesktopThreadTitleMatches 'Shared title ABC' 'Shared title')) 'Plain shared prefix blocked'
     $nullPost = Test-RolloutShowsNewResumedTurn $preBig $null $restartUtc
     Assert-True (!$nullPost.Verified) 'Null post state safely rejected'
+    $moved = $preBig.PSObject.Copy()
+    $moved.RolloutPath = Join-Path $tempRoot 'other-file.jsonl'
+    Assert-True (!(Test-CcSameOpenTurn $preBig $moved)) 'Cannot continue a different rollout with a matching ID'
+    $moved = $preBig.PSObject.Copy()
+    $moved.LastEventTimestampUtc = $moved.LastEventTimestampUtc.AddSeconds(1)
+    Assert-True (!(Test-CcSameOpenTurn $preBig $moved)) 'Changed lifecycle timestamp blocks late injection'
+    $reasonCheck = Invoke-CodexTaskContinuationCore -PreRestartTasks @($preBig) -RestartCompletedAtUtc $restartUtc -ResumeTasks `
+        -RolloutStateProvider { $preBig } -ResumeExecutor { [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_THREAD_UNPROVEN';Detail='Synthetic'} }
+    Assert-Equal $reasonCheck.ReasonCode 'DESKTOP_THREAD_UNPROVEN' 'Precise safe UI reason available to the summary'
     $preFail = [ordered]@{ Invokes = 0 }
     $missResult = Invoke-CodexTaskContinuationCore -PreRestartTasks @($preBig) -RestartCompletedAtUtc $restartUtc -ResumeTasks `
         -RolloutStateProvider { throw 'read failed' } -ResumeExecutor { $preFail.Invokes++ }
@@ -522,7 +531,7 @@ try {
                 if ($box.N -gt 2 -and $box.Case -eq 'typedAfter') { $box.Text='new draft' }
                 if ($box.N -gt 2 -and $box.Case -eq 'changedTab') { $title='Different Title' }
                 if ($box.N -gt 2 -and $box.Case -eq 'newEditor') { $rid='ed-2' }
-                [pscustomobject]@{ ThreadId=$id; ThreadTitle=$title; ComposerId=$rid
+                [pscustomobject]@{ ThreadId=$id; ThreadTitle=$title; ComposerId=$rid; SendThreadId=$id
                     LockedByOtherApp=($box.N -gt 2 -and $box.Case -eq 'locked'); ComposerCount=1; ComposerEnabled=$true
                     ComposerReadOnly=$false; ComposerTextTrimmed=$box.Text; SendButtonCount=1; SendButtonEnabled=($box.Case -ne 'rollbackFailed') }
             }
@@ -538,10 +547,51 @@ try {
         if ($caseName -in @('sendThrown','rollbackFailed')) { Assert-Equal $attempt.ReasonCode 'DESKTOP_SEND_UNCERTAIN' 'No false rollback success' }
     }
 
-    # Verify OS single-instance deep-link UUID binding helper
-    Assert-True (Test-CcRootCmdMatchesThreadDeepLink '"C:\Apps\chatgpt-desktop.exe" --single-argument codex://threads/11111111-1111-1111-1111-111111111111' '11111111-1111-1111-1111-111111111111') 'Exact deep-link UUID matches'
-    Assert-True (!(Test-CcRootCmdMatchesThreadDeepLink '"C:\Apps\chatgpt-desktop.exe" --single-argument codex://threads/22222222-2222-2222-2222-222222222222' '11111111-1111-1111-1111-111111111111')) 'Different deep-link UUID rejected'
-    Assert-True (!(Test-CcRootCmdMatchesThreadDeepLink '"C:\Apps\ChatGPT.exe"' '11111111-1111-1111-1111-111111111111')) 'Plain launch without thread UUID rejected'
+    # Identity must come from the editor tree. The launch command cannot prove current navigation.
+    $otherTid = '22222222-2222-2222-2222-222222222222'
+    Assert-Equal (Resolve-CcUiThreadId @('editor', ('thread-' + $uiTid), 'panel')) $uiTid 'Exact thread node'
+    Assert-Equal (Resolve-CcUiThreadId @("codex://threads/$uiTid",$uiTid)) $uiTid 'Repeated matching proof'
+    Assert-Equal (Resolve-CcUiThreadId @('editor','panel')) '' 'Missing proof'
+    Assert-Equal (Resolve-CcUiThreadId @($otherTid,('thread-' + $uiTid))) '' 'Conflicting ancestors'
+    Assert-Equal (Resolve-CcUiThreadId @("codex://threads/$uiTid/path")) '' 'No partial UUID match'
+    Assert-Equal (Resolve-CcUiThreadId @('thread-invalid',$uiTid)) '' 'Malformed thread marker'
+    foreach ($scenario in @('correct','sameTitle','truncated','explicitOther','conflicting','switchedAfterSet','buttonElsewhere','buttonUnknown','focusMoved','proofLost','buttonChanged')) {
+        $box = @{ Sends=0; Writes=0; Clears=0; Text=''; Reads=0 }
+        $uiCase = @{
+            ExpectedThreadId=$uiTid; ExpectedTitle='Synthetic review Alpha'; PromptText='synthetic'
+            MaxReadyChecks=1; MaxSendReadyChecks=1; PollDelayMs=0
+            SnapshotProvider={
+                $box.Reads++
+                $proof = @($uiTid)
+                $buttonTid = $uiTid
+                $label = 'Synthetic review Alpha'
+                if ($scenario -in @('sameTitle','truncated')) { $proof = @('editor') }
+                if ($scenario -eq 'truncated') { $label = 'Synthetic review...' }
+                if ($scenario -eq 'explicitOther') { $proof = @($otherTid) }
+                if ($scenario -eq 'conflicting') { $proof = @($otherTid, $uiTid) }
+                if ($scenario -eq 'switchedAfterSet' -and $box.Writes) { $proof = @($otherTid) }
+                if ($scenario -eq 'proofLost' -and $box.Writes) { $proof = @('blank') }
+                if ($scenario -eq 'focusMoved' -and $box.Reads -ge 2) { $proof = @($otherTid) }
+                if ($scenario -eq 'buttonElsewhere') { $buttonTid = $otherTid }
+                if ($scenario -eq 'buttonChanged' -and $box.Writes -gt 0) { $buttonTid=$otherTid }
+                if ($scenario -eq 'buttonUnknown') { $buttonTid = '' }
+                [pscustomobject]@{ ThreadId=(Resolve-CcUiThreadId $proof); ThreadTitle=$label; ComposerId='reused-editor'
+                    RootCommandLine=('fake codex://threads/' + $uiTid); LockedByOtherApp=$false; ComposerCount=1
+                    ComposerEnabled=$true; ComposerReadOnly=$false; ComposerTextTrimmed=$box.Text; SendButtonCount=1
+                    SendThreadId=$buttonTid; SendButtonEnabled=$true }
+            }
+            SetComposerText={ param($t) if ($t) { $box.Writes++ } else { $box.Clears++ }; $box.Text=$t }
+            InvokeSendButton={ $box.Sends++ }
+        }
+        $attempt = Invoke-CodexDesktopUiSendCore @uiCase
+        Assert-Equal $box.Sends ([int]($scenario -eq 'correct')) "Only proven target sends: $scenario"
+        Assert-Equal $attempt.InvokedOk ($scenario -eq 'correct') "Honest status: $scenario"
+        if ($scenario -in @('sameTitle','truncated','explicitOther','conflicting','focusMoved','buttonElsewhere','buttonUnknown')) {
+            Assert-Equal $box.Writes 0 "No writes when uncertain: $scenario"
+        }
+        if ($scenario -eq 'buttonChanged') { Assert-Equal $box.Clears 1 'Safe guarded rollback after button drift' }
+        if ($scenario -in @('switchedAfterSet','proofLost')) { Assert-Equal $box.Clears 0 'Do not clear a changed editor' }
+    }
 
     # Verify Markdown backtick-stripped & double-ellipsis toolbar title matching
     $bt = [string][char]0x0060
@@ -549,6 +599,97 @@ try {
     Assert-True (Test-DesktopThreadTitleMatches -ExpectedTitle "Audit ${bt}C:\path\file.ps1${bt} now$el" -ActualTitle "Audit C:\path\file.ps1 now$el") 'Backtick-stripped toolbar title matches'
     Assert-True (Test-DesktopThreadTitleMatches -ExpectedTitle "Audit ${bt}C:\path\file.ps1${bt} long suffix here$el" -ActualTitle "Audit C:\path\file.ps1 long$el") 'Double-ellipsis truncated backtick-stripped title matches'
     Assert-True (!(Test-DesktopThreadTitleMatches -ExpectedTitle "Audit ${bt}C:\path\file.ps1${bt} now$el" -ActualTitle "Different thread title$el")) 'Unrelated toolbar title rejected'
+
+    # Scheme A regression tests: Test-CcSameOpenTurn same-turn exhaustion transition
+    $origTurn = $preBig.PSObject.Copy()
+    $origTurn.State = 'IN_PROGRESS'
+    $origTurn | Add-Member -NotePropertyName LastStartedTsUtc -NotePropertyValue $origTurn.LastEventTimestampUtc -Force
+    $sameLimit = $origTurn.PSObject.Copy()
+    $sameLimit.State = 'FAILED_USAGE_LIMIT'
+    $sameLimit.FileLength = $origTurn.FileLength + 256
+    $sameLimit.LastEventTimestampUtc = $origTurn.LastEventTimestampUtc.AddSeconds(5)
+    Assert-True (Test-CcSameOpenTurn $origTurn $sameLimit) 'Same turn IN_PROGRESS->FAILED_USAGE_LIMIT accepted'
+    $badLimitTurn = $sameLimit.PSObject.Copy()
+    $badLimitTurn.UnfinishedTurnId = 'other-turn'
+    Assert-True (!(Test-CcSameOpenTurn $origTurn $badLimitTurn)) 'Different turn FAILED_USAGE_LIMIT rejected'
+    $badLimitTs = $sameLimit.PSObject.Copy()
+    $badLimitTs.LastEventTimestampUtc = $origTurn.LastEventTimestampUtc.AddSeconds(-1)
+    Assert-True (!(Test-CcSameOpenTurn $origTurn $badLimitTs)) 'Earlier timestamp FAILED_USAGE_LIMIT rejected'
+
+    # Scheme A regression tests: session_index duplicate-title collision guard
+    $tidA = '11111111-1111-1111-1111-111111111111'
+    $tidB = '22222222-2222-2222-2222-222222222222'
+    $mapUnique = Get-CodexSessionIndexLatestTitles -IndexLines @(
+        "{`"id`":`"$tidA`",`"thread_name`":`"Unique Review Alpha Task`"}",
+        "{`"id`":`"$tidB`",`"thread_name`":`"Completely Different Beta`"}"
+    )
+    Assert-True (Test-CodexThreadTitleUniqueInIndex -ThreadId $tidA -ExpectedTitle 'Unique Review Alpha Task' -ActualUiTitle 'Unique Review Alpha Task' -TitlesById $mapUnique) 'Unique title passes collision guard'
+    $mapDupExact = Get-CodexSessionIndexLatestTitles -IndexLines @(
+        "{`"id`":`"$tidA`",`"thread_name`":`"Shared Duplicate Title`"}",
+        "{`"id`":`"$tidB`",`"thread_name`":`"Shared Duplicate Title`"}"
+    )
+    Assert-True (!(Test-CodexThreadTitleUniqueInIndex -ThreadId $tidA -ExpectedTitle 'Shared Duplicate Title' -ActualUiTitle 'Shared Duplicate Title' -TitlesById $mapDupExact)) 'Exact duplicate title blocked'
+    $mapDupBt = Get-CodexSessionIndexLatestTitles -IndexLines @(
+        "{`"id`":`"$tidA`",`"thread_name`":`"Check ${bt}script.ps1${bt} output`"}",
+        "{`"id`":`"$tidB`",`"thread_name`":`"Check script.ps1 output`"}"
+    )
+    Assert-True (!(Test-CodexThreadTitleUniqueInIndex -ThreadId $tidA -ExpectedTitle "Check ${bt}script.ps1${bt} output" -ActualUiTitle 'Check script.ps1 output' -TitlesById $mapDupBt)) 'Backtick-stripped duplicate title blocked'
+    $mapDupTrunc = Get-CodexSessionIndexLatestTitles -IndexLines @(
+        "{`"id`":`"$tidA`",`"thread_name`":`"Project Alpha Build Pipeline Step One`"}",
+        "{`"id`":`"$tidB`",`"thread_name`":`"Project Alpha Build Pipeline Step Two`"}"
+    )
+    Assert-True (!(Test-CodexThreadTitleUniqueInIndex -ThreadId $tidA -ExpectedTitle 'Project Alpha Build Pipeline Step One' -ActualUiTitle 'Project Alpha Build Pipeline...' -TitlesById $mapDupTrunc)) 'Ambiguous truncated toolbar title blocked'
+    $mapRenamed = Get-CodexSessionIndexLatestTitles -IndexLines @(
+        "{`"id`":`"$tidA`",`"thread_name`":`"Initially Shared Title`"}",
+        "{`"id`":`"$tidB`",`"thread_name`":`"Initially Shared Title`"}",
+        "{`"id`":`"$tidB`",`"thread_name`":`"Renamed Away Later Title`"}"
+    )
+    Assert-True (Test-CodexThreadTitleUniqueInIndex -ThreadId $tidA -ExpectedTitle 'Initially Shared Title' -ActualUiTitle 'Initially Shared Title' -TitlesById $mapRenamed) 'Renamed-away old duplicate passes'
+
+    # Scheme A regression tests: Two-Tier UIA + DeepLink + Unique Index Title
+    Assert-Equal (Resolve-CcUiThreadIdState @('editor','panel')).Status 'NONE' 'Missing UUID returns NONE'
+    Assert-Equal (Resolve-CcUiThreadIdState @($tidA)).Status 'MATCHED' 'Valid UUID returns MATCHED'
+    Assert-Equal (Resolve-CcUiThreadIdState @($tidA,$tidB)).Status 'CONFLICT' 'Conflicting UUIDs return CONFLICT'
+    foreach ($t2 in @('tier2RealDesktopUnique','tier2AmbiguousTitle','tier2NoDeepLink','tier2EditorForeignUuid','tier2EditorConflict','tier2SendForeignUuid','tier2SendConflictAfterSet')) {
+        $b2 = @{ Sends=0; Writes=0; Clears=0; Text='' }
+        $r2 = Invoke-CodexDesktopUiSendCore -ExpectedThreadId $tidA -ExpectedTitle 'Unique Review Alpha Task' -PromptText 'synthetic' `
+            -MaxReadyChecks 1 -MaxSendReadyChecks 1 -PollDelayMs 0 `
+            -SnapshotProvider ({
+                $eTid = ''; $eSt = 'NONE'; $dl = $true; $uq = $true; $sTid = ''; $sSt = 'NONE'
+                if ($t2 -eq 'tier2AmbiguousTitle') { $uq = $false }
+                if ($t2 -eq 'tier2NoDeepLink') { $dl = $false }
+                if ($t2 -eq 'tier2EditorForeignUuid') { $eTid = $tidB; $eSt = 'MATCHED' }
+                if ($t2 -eq 'tier2EditorConflict') { $eSt = 'CONFLICT' }
+                if ($t2 -eq 'tier2SendForeignUuid') { $sTid = $tidB; $sSt = 'MATCHED' }
+                if ($t2 -eq 'tier2SendConflictAfterSet' -and $b2.Writes -gt 0) { $sTid = $tidB; $sSt = 'MATCHED' }
+                [pscustomobject]@{
+                    ThreadId = $eTid; UiThreadState = $eSt; DeepLinkVerified = $dl; TitleUniqueInIndex = $uq
+                    ThreadTitle = 'Unique Review Alpha Task'; ComposerId = 'ed-t2'; LockedByOtherApp = $false
+                    ComposerCount = 1; ComposerEnabled = $true; ComposerReadOnly = $false; ComposerTextTrimmed = $b2.Text
+                    SendThreadId = $sTid; SendUiThreadState = $sSt; SendButtonCount = 1; SendButtonEnabled = $true
+                }
+            }.GetNewClosure()) `
+            -SetComposerText ({ param($t) if ($t) { $b2.Writes++ } else { $b2.Clears++ }; $b2.Text = $t }.GetNewClosure()) `
+            -InvokeSendButton ({ $b2.Sends++ }.GetNewClosure())
+        if ($t2 -eq 'tier2RealDesktopUnique') {
+            Assert-True $r2.InvokedOk 'Tier-2 unique desktop sends cleanly'
+            Assert-Equal $b2.Writes 1 'Tier-2 unique desktop writes once'
+            Assert-Equal $b2.Sends 1 'Tier-2 unique desktop sends once'
+        } elseif ($t2 -eq 'tier2AmbiguousTitle') {
+            Assert-True (!$r2.InvokedOk) 'Tier-2 ambiguous title rejected'
+            Assert-Equal $r2.ReasonCode 'DESKTOP_TITLE_AMBIGUOUS' 'Tier-2 ambiguous title reason code'
+            Assert-Equal $b2.Writes 0 'Tier-2 ambiguous title writes 0'
+            Assert-Equal $b2.Sends 0 'Tier-2 ambiguous title sends 0'
+        } elseif ($t2 -eq 'tier2SendConflictAfterSet') {
+            Assert-True (!$r2.InvokedOk) 'Tier-2 send conflict after set rejected'
+            Assert-Equal $b2.Sends 0 'Tier-2 send conflict sends 0'
+            Assert-Equal $b2.Clears 1 'Tier-2 send conflict rolls back composer'
+        } else {
+            Assert-True (!$r2.InvokedOk) "Tier-2 rejects $t2"
+            Assert-Equal $b2.Writes 0 "Tier-2 writes 0 for $t2"
+            Assert-Equal $b2.Sends 0 "Tier-2 sends 0 for $t2"
+        }
+    }
 
     Write-Output "ALL $($script:PassedAssertions) STAGE-3 TASK CONTINUATION OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CODEX SESSIONS TOUCHED)."
     exit 0

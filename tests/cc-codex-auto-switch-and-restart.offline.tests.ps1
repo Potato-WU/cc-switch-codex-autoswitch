@@ -13,7 +13,6 @@ $ErrorActionPreference = 'Stop'
 
 $scriptsDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts'
 if (-not (Test-Path -LiteralPath $scriptsDir)) { $scriptsDir = $PSScriptRoot }
-
 $scriptPath = Join-Path $scriptsDir 'cc-codex-auto-switch-and-restart.ps1'
 if (-not (Test-Path -LiteralPath $scriptPath)) {
     throw "Script not found: $scriptPath"
@@ -50,9 +49,9 @@ $hoursW   = -join @([char]0x5C0F, [char]0x65F6)
 $remainW  = -join @([char]0x5269, [char]0x4F59)
 $exhaustW = -join @([char]0x5DF2, [char]0x7528, [char]0x5B8C)
 
-$cardA1Full = "OpenAI Official${fwOpen}T1${fwClose}_a1"
 $cardB2Full = "OpenAI Official${fwOpen}T1${fwClose}_b2"
-$cardB2Half = 'OpenAI Official (T1) _b2'
+$cardA1Full = "OpenAI Official${fwOpen}T1${fwClose}_a1"
+$cardA1Half = 'OpenAI Official (T1) _a1'
 $fakeInst   = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0'
 $fakeExe    = "$fakeInst\app\ChatGPT.exe"
 $fakeAumid  = 'OpenAI.Codex_2p2nqsd0c76g0!App'
@@ -98,8 +97,8 @@ try {
             PostSwitchVerified = $PostSwitchVerified
             RestartOk          = $RestartOk
             RestartFailCode    = $RestartFailCode
-            CardMaFull         = $cardA1Full
-            CardChFull         = $cardB2Full
+            CardMaFull         = $cardB2Full
+            CardChFull         = $cardA1Full
             FakeExe            = $fakeExe
             FakeAumid          = $fakeAumid
             TickCount          = 0
@@ -127,7 +126,7 @@ try {
                     ReasonCode                  = 'OK'
                     Detail                      = 'Synthetic exact match'
                     CardName                    = $state.CardChFull
-                    CardNameCodePoints          = 'OpenAI[U+0020]Official[U+FF08]T1[U+FF09]_b2'
+                    CardNameCodePoints          = 'OpenAI[U+0020]Official[U+FF08]T1[U+FF09]_a1'
                     ActiveCardName              = $state.CardMaFull
                     AccountSha256Prefix         = 'e776d2404d38'
                     ActiveAccountSha256Prefix   = '62a3a28b3183'
@@ -189,7 +188,7 @@ try {
 
     # 1A: Active 5h = 10% without -ForceCheck stops cleanly
     $m1A = New-DefaultMocks -ActivePct 10
-    $r1A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardB2Full -LatchFilePath (New-TempLatch) `
+    $r1A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardA1Full -LatchFilePath (New-TempLatch) `
         -ClockProvider $m1A.ClockProvider -ActiveQuotaProvider $m1A.ActiveQuotaProvider `
         -CandidateMapProvider $m1A.CandidateMapProvider -CodexTreeProvider $m1A.CodexTreeProvider `
         -ConfirmProvider $m1A.ConfirmProvider -PreSwitchVerifyProvider $m1A.PreSwitchVerifyProvider `
@@ -214,7 +213,7 @@ try {
 
     # 1C: Unverified cached active quota rejected
     $m1C = New-DefaultMocks -ActivePct 2 -FreshQuota $false
-    $r1C = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardB2Full -LatchFilePath (New-TempLatch) `
+    $r1C = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardA1Full -LatchFilePath (New-TempLatch) `
         -ClockProvider $m1C.ClockProvider -ActiveQuotaProvider $m1C.ActiveQuotaProvider `
         -CandidateMapProvider $m1C.CandidateMapProvider -CodexTreeProvider $m1C.CodexTreeProvider `
         -ConfirmProvider $m1C.ConfirmProvider -PreSwitchVerifyProvider $m1C.PreSwitchVerifyProvider `
@@ -235,14 +234,14 @@ try {
         -SwitchInvokeProvider $m2A.SwitchInvokeProvider -PostSwitchVerifyProvider $m2A.PostSwitchVerifyProvider `
         -CodexRestartProvider $m2A.CodexRestartProvider
     Assert-Equal $r2A.Status 'DRY_RUN_READY' '2A: default dry-run ready'
-    Assert-Equal $r2A.TargetCardName $cardB2Full '2A: verbatim full-width target card'
+    Assert-Equal $r2A.TargetCardName $cardA1Full '2A: verbatim full-width target card'
     Assert-Equal $r2A.CodexOldRootPid 13500 '2A: reports discovered Codex desktop root PID'
     Assert-Equal $m2A.State.SwitchCalls 0 '2A: 0 switches'
     Assert-Equal $m2A.State.RestartCalls 0 '2A: 0 restarts'
 
     # 2B: Half-width -ConfirmTargetCard rejected against full-width live target
     $m2B = New-DefaultMocks -ActivePct 5
-    $r2B = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardB2Half -LatchFilePath (New-TempLatch) `
+    $r2B = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardA1Half -LatchFilePath (New-TempLatch) `
         -ClockProvider $m2B.ClockProvider -ActiveQuotaProvider $m2B.ActiveQuotaProvider `
         -CandidateMapProvider $m2B.CandidateMapProvider -CodexTreeProvider $m2B.CodexTreeProvider `
         -ConfirmProvider $m2B.ConfirmProvider -PreSwitchVerifyProvider $m2B.PreSwitchVerifyProvider `
@@ -274,7 +273,7 @@ try {
 
     # 2D: Pre-switch UI drift after confirmation aborts cleanly with 0 switches
     $m2D = New-DefaultMocks -ActivePct 5 -PreSwitchValid $false
-    $r2D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardB2Full -LatchFilePath (New-TempLatch) `
+    $r2D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardA1Full -LatchFilePath (New-TempLatch) `
         -ClockProvider $m2D.ClockProvider -ActiveQuotaProvider $m2D.ActiveQuotaProvider `
         -CandidateMapProvider $m2D.CandidateMapProvider -CodexTreeProvider $m2D.CodexTreeProvider `
         -ConfirmProvider $m2D.ConfirmProvider -PreSwitchVerifyProvider $m2D.PreSwitchVerifyProvider `
@@ -289,7 +288,7 @@ try {
     # 3A: Switch throws -> persistent latch active, NO restart, next run blocked until cleared
     $latch3A = New-TempLatch
     $m3A = New-DefaultMocks -ActivePct 3 -SwitchThrows $true
-    $r3A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardB2Full -LatchFilePath $latch3A `
+    $r3A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardA1Full -LatchFilePath $latch3A `
         -ClockProvider $m3A.ClockProvider -ActiveQuotaProvider $m3A.ActiveQuotaProvider `
         -CandidateMapProvider $m3A.CandidateMapProvider -CodexTreeProvider $m3A.CodexTreeProvider `
         -ConfirmProvider $m3A.ConfirmProvider -PreSwitchVerifyProvider $m3A.PreSwitchVerifyProvider `
@@ -302,7 +301,7 @@ try {
 
     # 3B: Subsequent run against same latch file is immediately blocked
     $m3B = New-DefaultMocks -ActivePct 3
-    $r3B = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardB2Full -LatchFilePath $latch3A `
+    $r3B = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardA1Full -LatchFilePath $latch3A `
         -ClockProvider $m3B.ClockProvider -ActiveQuotaProvider $m3B.ActiveQuotaProvider `
         -CandidateMapProvider $m3B.CandidateMapProvider -CodexTreeProvider $m3B.CodexTreeProvider `
         -ConfirmProvider $m3B.ConfirmProvider -PreSwitchVerifyProvider $m3B.PreSwitchVerifyProvider `
@@ -319,7 +318,7 @@ try {
     # 3D: Switch invokes OK but post-switch UI fails verification -> locked, NO restart
     $latch3D = New-TempLatch
     $m3D = New-DefaultMocks -ActivePct 3 -PostSwitchVerified $false
-    $r3D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardB2Full -LatchFilePath $latch3D `
+    $r3D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardA1Full -LatchFilePath $latch3D `
         -ClockProvider $m3D.ClockProvider -ActiveQuotaProvider $m3D.ActiveQuotaProvider `
         -CandidateMapProvider $m3D.CandidateMapProvider -CodexTreeProvider $m3D.CodexTreeProvider `
         -ConfirmProvider $m3D.ConfirmProvider -PreSwitchVerifyProvider $m3D.PreSwitchVerifyProvider `
@@ -375,7 +374,7 @@ try {
     # 4D: Restart relaunch failure persists lockout latch
     $latch4D = New-TempLatch
     $m4D = New-DefaultMocks -ActivePct 3 -RestartOk $false -RestartFailCode 'LOCKED_RESTART_RELAUNCH_FAILED'
-    $r4D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardB2Full -LatchFilePath $latch4D `
+    $r4D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardA1Full -LatchFilePath $latch4D `
         -ClockProvider $m4D.ClockProvider -ActiveQuotaProvider $m4D.ActiveQuotaProvider `
         -CandidateMapProvider $m4D.CandidateMapProvider -CodexTreeProvider $m4D.CodexTreeProvider `
         -ConfirmProvider $m4D.ConfirmProvider -PreSwitchVerifyProvider $m4D.PreSwitchVerifyProvider `
@@ -390,14 +389,14 @@ try {
     # 5A: Full switch + restart verified, latch cleared, SessionContinuationVerified=$false
     $latch5A = New-TempLatch
     $m5A = New-DefaultMocks -ActivePct 4
-    $r5A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardB2Full -LatchFilePath $latch5A `
+    $r5A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardA1Full -LatchFilePath $latch5A `
         -ClockProvider $m5A.ClockProvider -ActiveQuotaProvider $m5A.ActiveQuotaProvider `
         -CandidateMapProvider $m5A.CandidateMapProvider -CodexTreeProvider $m5A.CodexTreeProvider `
         -ConfirmProvider $m5A.ConfirmProvider -PreSwitchVerifyProvider $m5A.PreSwitchVerifyProvider `
         -SwitchInvokeProvider $m5A.SwitchInvokeProvider -PostSwitchVerifyProvider $m5A.PostSwitchVerifyProvider `
         -CodexRestartProvider $m5A.CodexRestartProvider
     Assert-Equal $r5A.Status 'SWITCH_AND_RESTART_VERIFIED' '5A: full happy path verified'
-    Assert-Equal $r5A.TargetCardName $cardB2Full '5A: exact full-width target card'
+    Assert-Equal $r5A.TargetCardName $cardA1Full '5A: exact full-width target card'
     Assert-Equal $r5A.CodexNewRootPid 44056 '5A: new root PID reported'
     Assert-True ($r5A.SwitchInvoked -and $r5A.PostSwitchUiVerified -and $r5A.RestartInvoked -and $r5A.RestartVerified) '5A: all execution flags true'
     Assert-True (-not $r5A.SessionContinuationVerified) '5A: honestly reports SessionContinuationVerified=false'
@@ -410,7 +409,7 @@ try {
     # 5B: -SkipRestart happy path
     $latch5B = New-TempLatch
     $m5B = New-DefaultMocks -ActivePct 4
-    $r5B = Invoke-AutoSwitchAndRestartCore -Apply -SkipRestart -ConfirmTargetCard $cardB2Full -LatchFilePath $latch5B `
+    $r5B = Invoke-AutoSwitchAndRestartCore -Apply -SkipRestart -ConfirmTargetCard $cardA1Full -LatchFilePath $latch5B `
         -ClockProvider $m5B.ClockProvider -ActiveQuotaProvider $m5B.ActiveQuotaProvider `
         -CandidateMapProvider $m5B.CandidateMapProvider -CodexTreeProvider $m5B.CodexTreeProvider `
         -ConfirmProvider $m5B.ConfirmProvider -PreSwitchVerifyProvider $m5B.PreSwitchVerifyProvider `
@@ -435,7 +434,7 @@ try {
     $latch6A = New-TempLatch
     $m6A = New-DefaultMocks -ActivePct 3
     $contCalls6A = [ordered]@{ Count = 0 }
-    $r6A = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardB2Full -LatchFilePath $latch6A `
+    $r6A = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardA1Full -LatchFilePath $latch6A `
         -ClockProvider $m6A.ClockProvider -ActiveQuotaProvider $m6A.ActiveQuotaProvider `
         -CandidateMapProvider $m6A.CandidateMapProvider -CodexTreeProvider $m6A.CodexTreeProvider `
         -ConfirmProvider $m6A.ConfirmProvider -PreSwitchVerifyProvider $m6A.PreSwitchVerifyProvider `
@@ -462,7 +461,7 @@ try {
     # 6B: -AutoContinueTasks when continuation fails -> SWITCH_RESTART_OK_CONTINUATION_UNVERIFIED (honest false!)
     $latch6B = New-TempLatch
     $m6B = New-DefaultMocks -ActivePct 3
-    $r6B = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardB2Full -LatchFilePath $latch6B `
+    $r6B = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardA1Full -LatchFilePath $latch6B `
         -ClockProvider $m6B.ClockProvider -ActiveQuotaProvider $m6B.ActiveQuotaProvider `
         -CandidateMapProvider $m6B.CandidateMapProvider -CodexTreeProvider $m6B.CodexTreeProvider `
         -ConfirmProvider $m6B.ConfirmProvider -PreSwitchVerifyProvider $m6B.PreSwitchVerifyProvider `
@@ -487,7 +486,7 @@ try {
     # 6C: -AutoContinueTasks when 0 unfinished tasks -> SWITCH_AND_RESTART_VERIFIED + SessionContinuationVerified=true
     $latch6C = New-TempLatch
     $m6C = New-DefaultMocks -ActivePct 3
-    $r6C = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardB2Full -LatchFilePath $latch6C `
+    $r6C = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardA1Full -LatchFilePath $latch6C `
         -ClockProvider $m6C.ClockProvider -ActiveQuotaProvider $m6C.ActiveQuotaProvider `
         -CandidateMapProvider $m6C.CandidateMapProvider -CodexTreeProvider $m6C.CodexTreeProvider `
         -ConfirmProvider $m6C.ConfirmProvider -PreSwitchVerifyProvider $m6C.PreSwitchVerifyProvider `
@@ -541,7 +540,7 @@ try {
         -CandidateMapProvider $m6D3.CandidateMapProvider -CodexTreeProvider $m6D3.CodexTreeProvider `
         -ConfirmProvider $m6D3.ConfirmProvider -PreSwitchVerifyProvider $m6D3.PreSwitchVerifyProvider `
         -SwitchInvokeProvider $m6D3.SwitchInvokeProvider -PostSwitchVerifyProvider $m6D3.PostSwitchVerifyProvider `
-        -CodexRestartProvider $m6D3.CodexRestartProvider
+        -CodexRestartProvider $m6D3.CodexRestartProvider -PreRestartTaskProvider { [pscustomobject]@{ UnfinishedTasks=@() } }
     Assert-Equal $r6D3.ReasonCode 'PRE_SWITCH_STATE_DRIFT' '6D3: unattended still aborts on pre-switch drift'
     Assert-Equal $m6D3.State.SwitchCalls 0 '6D3: 0 switches on drift'
 
@@ -694,14 +693,55 @@ try {
     # Verify pinned Desktop process identity guard (prevents PID reuse & protected process kill)
     $instLoc = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0'
     $t0 = [datetime]::new(2026, 12, 27, 17, 0, 0, [System.DateTimeKind]::Utc)
-    Assert-True (Test-CcPinnedDesktopProcessIdentity -ProcessId 4444 -ProcessPath "$instLoc\app\ChatGPT.exe" -ProcessSessionId 1 -ProcessStartTimeUtc $t0.AddMilliseconds(50) -ExpectedInstallLocation $instLoc -ExpectedSessionId 1 -ExpectedCreatedUtc $t0 -ProtectedPids @(9999)) 'Pinned identity matches exact Desktop member'
-    Assert-True (!(Test-CcPinnedDesktopProcessIdentity -ProcessId 4444 -ProcessPath "$instLoc\app\ChatGPT.exe" -ProcessSessionId 1 -ProcessStartTimeUtc $t0.AddSeconds(5) -ExpectedInstallLocation $instLoc -ExpectedSessionId 1 -ExpectedCreatedUtc $t0 -ProtectedPids @(9999))) 'Pinned identity rejects reused PID with drifted start time'
-    Assert-True (!(Test-CcPinnedDesktopProcessIdentity -ProcessId 9999 -ProcessPath "$instLoc\app\resources\codex.exe" -ProcessSessionId 1 -ProcessStartTimeUtc $t0 -ExpectedInstallLocation $instLoc -ExpectedSessionId 1 -ExpectedCreatedUtc $t0 -ProtectedPids @(9999))) 'Pinned identity rejects protected PID even inside same install path'
-    Assert-True (!(Test-CcPinnedDesktopProcessIdentity -ProcessId 5555 -ProcessPath 'C:\Windows\System32\notepad.exe' -ProcessSessionId 1 -ProcessStartTimeUtc $t0 -ExpectedInstallLocation $instLoc -ExpectedSessionId 1 -ExpectedCreatedUtc $t0 -ProtectedPids @())) 'Pinned identity rejects foreign executable'
+    $pin = @{ ProcessId=4444; ProcessPath="$instLoc\app\ChatGPT.exe"; ProcessSessionId=1; ProcessStartTimeUtc=$t0
+        ExpectedInstallLocation=$instLoc; ExpectedSessionId=1; ExpectedCreatedUtc=$t0; ExpectedProcessPath="$instLoc\app\ChatGPT.exe"; ProtectedPids=@(9999) }
+    Assert-True (Test-CcPinnedDesktopProcessIdentity @pin) 'Exact lifetime and path accepted'
+    foreach ($ms in @(1,50,1500,2000,2001,-1,-50)) {
+        $pin.ProcessStartTimeUtc=$t0.AddMilliseconds($ms)
+        Assert-True (!(Test-CcPinnedDesktopProcessIdentity @pin)) "Reject PID time delta $ms ms"
+    }
+    $pin.ProcessStartTimeUtc=$t0
+    $pin.ProcessPath="$instLoc\app\resources\codex.exe"
+    Assert-True (!(Test-CcPinnedDesktopProcessIdentity @pin)) 'Same installation, different executable'
+    $pin.ProcessPath=$pin.ExpectedProcessPath
+    $pin.ProcessSessionId=3
+    Assert-True (!(Test-CcPinnedDesktopProcessIdentity @pin)) 'Other logon session rejected'
+    $pin.ProcessSessionId=1
+    $pin.ExpectedCreatedUtc=$null
+    Assert-True (!(Test-CcPinnedDesktopProcessIdentity @pin)) 'No creation time refused'
+    Assert-True (!(Test-CcPinnedDesktopProcessIdentity -ProcessId 4444 -ProcessPath "$instLoc\app\ChatGPT.exe" -ExpectedProcessPath "$instLoc\app\ChatGPT.exe" -ProcessSessionId 1 -ProcessStartTimeUtc $t0.AddSeconds(5) -ExpectedInstallLocation $instLoc -ExpectedSessionId 1 -ExpectedCreatedUtc $t0 -ProtectedPids @(9999))) 'Pinned identity rejects reused PID with drifted start time'
+    Assert-True (!(Test-CcPinnedDesktopProcessIdentity -ProcessId 9999 -ProcessPath "$instLoc\app\resources\codex.exe" -ExpectedProcessPath "$instLoc\app\resources\codex.exe" -ProcessSessionId 1 -ProcessStartTimeUtc $t0 -ExpectedInstallLocation $instLoc -ExpectedSessionId 1 -ExpectedCreatedUtc $t0 -ProtectedPids @(9999))) 'Protected PID rejected'
+    Assert-True (!(Test-CcPinnedDesktopProcessIdentity -ProcessId 5555 -ProcessPath 'C:\Windows\System32\notepad.exe' -ExpectedProcessPath 'C:\Windows\System32\notepad.exe' -ProcessSessionId 1 -ProcessStartTimeUtc $t0 -ExpectedInstallLocation $instLoc -ExpectedSessionId 1 -ExpectedCreatedUtc $t0 -ProtectedPids @())) 'Foreign executable rejected'
 
-    # Multi-task policy regressions (Block default vs ResumeLatest)
-    $mt1 = [pscustomobject]@{ ThreadId = 'tid-latest'; State = 'FAILED_USAGE_LIMIT'; UnfinishedTurnId = 'u1'; LastEventTimestampUtc = $t0; LimitAccountHash = '111122223333' }
-    $mt2 = [pscustomobject]@{ ThreadId = 'tid-older';  State = 'FAILED_USAGE_LIMIT'; UnfinishedTurnId = 'u2'; LastEventTimestampUtc = $t0.AddMinutes(-1); LimitAccountHash = '111122223333' }
+    # Scheme A regression tests: System32 conhost, OpenAI.CodexPrimaryRuntime aux child, microsecond CIM precision
+    $sysConhost = [System.IO.Path]::Combine([System.Environment]::GetFolderPath('System'), 'conhost.exe')
+    Assert-True (Test-CcSystemConsoleHostPath $sysConhost) 'System32 conhost accepted'
+    Assert-True (!(Test-CcSystemConsoleHostPath 'C:\Windows\System32\notepad.exe')) 'Non-conhost rejected'
+    Assert-True (!(Test-CcSystemConsoleHostPath 'C:\Temp\conhost.exe')) 'Spoofed conhost dir rejected'
+    Assert-True (!(Test-CcSystemConsoleHostPath 'C:\Windows\System32\..\System32\conhost.exe')) 'Traversal conhost rejected'
+
+    $auxNode = 'C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1221-1159-0_26.1221.1159.0_x64__3k8sg7r9htsxt\dependencies\node\bin\node.exe'
+    Assert-True (Test-CcAllowedAuxRuntimePath -ProcessPath $auxNode -ExpectedInstallLocation $instLoc) 'CodexPrimaryRuntime node path accepted'
+    Assert-True (!(Test-CcAllowedAuxRuntimePath -ProcessPath 'C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntimeEvil\node.exe' -ExpectedInstallLocation $instLoc)) 'Spoofed sibling package prefix rejected'
+    Assert-True (!(Test-CcAllowedAuxRuntimePath -ProcessPath 'C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26\..\Evil\node.exe' -ExpectedInstallLocation $instLoc)) 'Traversal in aux runtime rejected'
+    $auxPin = @{ ProcessId=7777; ProcessPath=$auxNode; ProcessSessionId=1; ProcessStartTimeUtc=$t0
+        ExpectedInstallLocation=$instLoc; ExpectedSessionId=1; ExpectedCreatedUtc=$t0; ExpectedProcessPath=$auxNode; ProtectedPids=@(9999) }
+    Assert-True (!(Test-CcPinnedDesktopProcessIdentity @auxPin)) 'Aux runtime rejected without switch'
+    Assert-True (Test-CcPinnedDesktopProcessIdentity @auxPin -AllowAuxRuntimeChild) 'Aux runtime accepted with switch'
+    foreach ($badAux in @('C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntimeEvil\node.exe', $sysConhost, 'C:\Windows\System32\notepad.exe')) {
+        $auxPin.ProcessPath = $badAux
+        $auxPin.ExpectedProcessPath = $badAux
+        Assert-True (!(Test-CcPinnedDesktopProcessIdentity @auxPin -AllowAuxRuntimeChild)) "Rejected even with AllowAuxRuntimeChild: $badAux"
+    }
+    $tMicro = [datetime]::new(($t0.Ticks + 5940L), [System.DateTimeKind]::Utc)
+    Assert-True (Test-CcExactCimTimestampMatch -ProcessStartTimeUtc ($tMicro.AddTicks(7)) -ExpectedCreatedUtc $tMicro) 'Microsecond CIM truncation matches +7 ticks'
+    Assert-True (!(Test-CcExactCimTimestampMatch -ProcessStartTimeUtc ($tMicro.AddTicks(10)) -ExpectedCreatedUtc $tMicro)) 'Microsecond CIM truncation rejects +10 ticks'
+    Assert-True (!(Test-CcExactCimTimestampMatch -ProcessStartTimeUtc ($tMicro.AddTicks(-1)) -ExpectedCreatedUtc $tMicro)) 'Microsecond CIM truncation rejects -1 tick'
+
+    # Never infer the target from ordering. The key identifies A even when B is newer.
+    $mt1=$fakeUlTask.PSObject.Copy()
+    $mt2=$fakeTask1.PSObject.Copy()
+    $mt2 | Add-Member -NotePropertyName LastEventTimestampUtc -NotePropertyValue $mt1.LastEventTimestampUtc.AddSeconds(1)
     $mBlock = New-DefaultMocks -ActivePct 5
     $rBlock = Invoke-AutoSwitchAndRestartCore -Apply -UnattendedAutoSwitch -AutoContinueTasks -MultiTaskPolicy 'Block' -LatchFilePath (New-TempLatch) `
         -ClockProvider $mBlock.ClockProvider -ActiveQuotaProvider $mBlock.ActiveQuotaProvider -CandidateMapProvider $mBlock.CandidateMapProvider `
@@ -712,17 +752,128 @@ try {
     Assert-Equal $rBlock.ReasonCode 'MULTIPLE_UNFINISHED_TASKS_AMBIGUOUS' 'MultiTaskPolicy Block reason'
     Assert-Equal $mBlock.State.SwitchCalls 0 'MultiTaskPolicy Block does not switch'
 
-    $mLatest = New-DefaultMocks -ActivePct 5
-    $resumedIds = [Collections.Generic.List[string]]::new()
-    $rLatest = Invoke-AutoSwitchAndRestartCore -Apply -UnattendedAutoSwitch -AutoContinueTasks -MultiTaskPolicy 'ResumeLatest' -LatchFilePath (New-TempLatch) `
-        -ClockProvider $mLatest.ClockProvider -ActiveQuotaProvider $mLatest.ActiveQuotaProvider -CandidateMapProvider $mLatest.CandidateMapProvider `
-        -CodexTreeProvider $mLatest.CodexTreeProvider -ConfirmProvider $mLatest.ConfirmProvider -PreSwitchVerifyProvider $mLatest.PreSwitchVerifyProvider `
-        -SwitchInvokeProvider $mLatest.SwitchInvokeProvider -PostSwitchVerifyProvider $mLatest.PostSwitchVerifyProvider -CodexRestartProvider $mLatest.CodexRestartProvider `
-        -PreRestartTaskProvider ({ return [pscustomobject]@{ UnfinishedTasks = @($mt1, $mt2) } }.GetNewClosure()) `
-        -TaskContinuationProvider ({ param($tasks, $rd) foreach ($tk in @($tasks)) { $resumedIds.Add([string]$tk.ThreadId) }; return [pscustomobject]@{ Status = 'CONTINUATION_VERIFIED'; ReasonCode = 'OK'; ResumedCount = @($tasks).Count; SessionContinuationVerified = $true; Detail = 'ok' } }.GetNewClosure())
-    Assert-Equal $rLatest.Status 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' 'MultiTaskPolicy ResumeLatest completes pipeline'
-    Assert-Equal $resumedIds.Count 1 'MultiTaskPolicy ResumeLatest resumes exactly 1 task'
-    Assert-Equal $resumedIds[0] 'tid-latest' 'MultiTaskPolicy ResumeLatest picks newest task'
+    $keyA=Get-CcLimitEventKey $mt1.ThreadId $mt1.UnfinishedTurnId $mt1.LastEventTimestampUtc
+    foreach ($scenario in @('onlyA','newerB','olderB','Bappears','Aremoved','changedTurn','changedPath','changedState','duplicateA','missingKeyTarget','wrongKey','legacyAmbiguous','legacySingle','schedulerMultiple','scheduledOverride','noTasksThenB','quota','quotaWrongThread','quotaWrongTurn','quotaNewerTurn','overrideDrift','staleBeforeSwitch','mutation')) {
+        $m = New-DefaultMocks -ActivePct 5
+        $x = @{ Scans=0; Sent=0; Target=''; Turn=''; Phase='before'; Scenario=$scenario; A=$mt1.PSObject.Copy(); B=$mt2.PSObject.Copy() }
+        $params = @{ Apply=$true; UnattendedAutoSwitch=$true; AutoContinueTasks=$true; TriggerEventKey=$keyA
+            MultiTaskPolicy='Block'; LatchFilePath=(New-TempLatch) }
+        foreach ($prop in $m.PSObject.Properties) { if ($prop.Name.EndsWith('Provider')) { $params[$prop.Name]=$prop.Value } }
+        if ($scenario -in @('scheduledOverride','overrideDrift')) { $m.State.ActivePct=75; $params.BypassQuotaGateOnRecentUsageLimit=$true }
+        if ($scenario -in @('scheduledOverride','overrideDrift','legacyAmbiguous','legacySingle','schedulerMultiple','noTasksThenB')) { $params.TriggerEventKey='' }
+        if ($scenario -in @('legacyAmbiguous','legacySingle')) { $params.MultiTaskPolicy='ResumeLatest' }
+        if ($scenario -eq 'wrongKey') { $params.TriggerEventKey='A'*64 }
+        if ($scenario -like 'quota*') {
+            $at=$x.A.LastEventTimestampUtc.AddSeconds(4)
+            $id=if ($scenario -eq 'quotaWrongThread') {'33333333-3333-3333-3333-333333333333'} else {$x.A.ThreadId}
+            $tag=if ($scenario -eq 'quotaWrongTurn') {'QT:other'} else {'QT:'}
+            $params.TriggerEventKey='QT.'+$at.Ticks+'.'+(Get-CcLimitEventKey $id $tag $at)
+            if ($scenario -eq 'quotaNewerTurn') { $x.A.LastEventTimestampUtc=$at.AddSeconds(1) }
+        }
+        $params.PreRestartTaskProvider={
+            $x.Scans++
+            $list=@($x.A)
+            if ($x.Scenario -in @('newerB','schedulerMultiple','scheduledOverride','legacyAmbiguous','quota','quotaWrongThread')) { $list=@($x.B,$x.A) }
+            if ($x.Scenario -eq 'olderB') { $list=@($x.A,$x.B) }
+            if ($x.Scenario -eq 'duplicateA') { $list=@($x.A,$x.A) }
+            if ($x.Scenario -eq 'missingKeyTarget' -or ($x.Scenario -eq 'overrideDrift' -and $x.Scans -gt 1)) { $list=@($x.B) }
+            if ($x.Scenario -eq 'staleBeforeSwitch' -and $x.Scans -gt 1) { $list=@($x.B) }
+            if ($x.Scenario -eq 'noTasksThenB') { $list=@() }
+            if ($x.Phase -eq 'after') {
+                switch ($x.Scenario) {
+                    'Bappears' { $list=@($x.B,$x.A) }
+                    'Aremoved' { $list=@($x.B) }
+                    'noTasksThenB' { $list=@($x.B) }
+                    'changedTurn' { $new=$x.A.PSObject.Copy(); $new.UnfinishedTurnId='other'; $list=@($new) }
+                    'mutation' { $x.A.UnfinishedTurnId='other' }
+                    'changedPath' { $new=$x.A.PSObject.Copy(); $new.RolloutPath='C:\fake\other'; $list=@($new) }
+                    'changedState' { $new=$x.A.PSObject.Copy(); $new.State='IN_PROGRESS'; $list=@($new) }
+                }
+            }
+            return [pscustomobject]@{UnfinishedTasks=$list}
+        }.GetNewClosure()
+        $normalSwitch=$params.SwitchInvokeProvider
+        $params.SwitchInvokeProvider={param($mapped) $x.Phase='after'; & $normalSwitch $mapped}.GetNewClosure()
+        $params.TaskContinuationProvider={
+            param($tasks,$utc)
+            foreach ($task in $tasks) { $x.Sent++; $x.Target=$task.ThreadId; $x.Turn=$task.UnfinishedTurnId }
+            [pscustomobject]@{Status='CONTINUATION_VERIFIED';ReasonCode='OK';Detail='synthetic';ResumedCount=$x.Sent;SessionContinuationVerified=$true}
+        }.GetNewClosure()
+        $testResult=Invoke-AutoSwitchAndRestartCore @params
+        if ($scenario -in @('onlyA','newerB','olderB','Bappears','scheduledOverride','quota')) {
+            Assert-Equal $testResult.Status 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' "Verified $scenario"
+            Assert-Equal $x.Sent 1 "Single submit $scenario"
+            Assert-Equal $x.Target $mt1.ThreadId "Thread A only $scenario"
+            Assert-Equal $x.Turn $mt1.UnfinishedTurnId "Original turn $scenario"
+        } else {
+            Assert-Equal $x.Sent 0 "No substitute continuation $scenario"
+            Assert-Equal $m.State.RestartCalls 0 "No unsafe restart $scenario"
+            if ($scenario -in @('Aremoved','changedTurn','mutation','changedPath','changedState','noTasksThenB')) {
+                Assert-Equal $m.State.SwitchCalls 1 "Drift after switch $scenario"
+                Assert-True (Read-AutoSwitchLatchFile $params.LatchFilePath).IsLocked "Drift locks $scenario"
+            } else {
+                Assert-Equal $m.State.SwitchCalls 0 "Precheck rejects $scenario"
+            }
+        }
+    }
+
+    # Scheme A pipeline tests: QT in-progress -> FAILED_USAGE_LIMIT (same turn), QT 0 tasks, and wrong-turn transition lock
+    foreach ($scA in @('quotaInProgressToLimit','quotaZeroTasksCompleted','inProgressToLimitWrongTurn')) {
+        $mA = New-DefaultMocks -ActivePct 5
+        $qtStart = $mt1.LastEventTimestampUtc.AddSeconds(-10)
+        $qtStamp = $mt1.LastEventTimestampUtc
+        $qtKey = 'QT.' + $qtStamp.Ticks + '.' + (Get-CcLimitEventKey $mt1.ThreadId 'QT:' $qtStamp)
+        $aBase = $mt1.PSObject.Copy()
+        $aBase.State = 'IN_PROGRESS'
+        $aBase.LastEventTimestampUtc = $qtStart
+        $aBase | Add-Member -NotePropertyName LastStartedTsUtc -NotePropertyValue $qtStart -Force
+        $aBase | Add-Member -NotePropertyName FileLength -NotePropertyValue 1024 -Force
+        $aBase | Add-Member -NotePropertyName LimitAccountHash -NotePropertyValue '' -Force
+        $stA = @{ Phase='before'; Sent=0; Target=''; Turn=''; Base=$aBase; Scenario=$scA; Stamp=$qtStamp }
+        $pA = @{ Apply=$true; UnattendedAutoSwitch=$true; AutoContinueTasks=$true; TriggerEventKey=$qtKey; MultiTaskPolicy='Block'; LatchFilePath=(New-TempLatch) }
+        foreach ($prop in $mA.PSObject.Properties) { if ($prop.Name.EndsWith('Provider')) { $pA[$prop.Name] = $prop.Value } }
+        $pA.PreRestartTaskProvider = {
+            if ($stA.Scenario -eq 'quotaZeroTasksCompleted') {
+                return [pscustomobject]@{ UnfinishedTasks = @() }
+            }
+            $tCur = $stA.Base.PSObject.Copy()
+            if ($stA.Phase -eq 'after') {
+                $tCur.State = 'FAILED_USAGE_LIMIT'
+                $tCur.FileLength = $stA.Base.FileLength + 512
+                $tCur.LastEventTimestampUtc = $stA.Stamp.AddSeconds(5)
+                if ($stA.Scenario -eq 'inProgressToLimitWrongTurn') {
+                    $tCur.UnfinishedTurnId = 'different-turn-id'
+                }
+            }
+            return [pscustomobject]@{ UnfinishedTasks = @($tCur) }
+        }.GetNewClosure()
+        $origSwA = $pA.SwitchInvokeProvider
+        $pA.SwitchInvokeProvider = { param($mapped) $stA.Phase='after'; & $origSwA $mapped }.GetNewClosure()
+        $pA.TaskContinuationProvider = {
+            param($tasks,$utc)
+            foreach ($task in $tasks) { $stA.Sent++; $stA.Target=$task.ThreadId; $stA.Turn=$task.UnfinishedTurnId }
+            [pscustomobject]@{Status='CONTINUATION_VERIFIED';ReasonCode='OK';Detail='synthetic';ResumedCount=$stA.Sent;SessionContinuationVerified=$true}
+        }.GetNewClosure()
+        $resA = Invoke-AutoSwitchAndRestartCore @pA
+        if ($scA -eq 'quotaInProgressToLimit') {
+            Assert-Equal $resA.Status 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' 'QT same-turn IN_PROGRESS->FAILED_USAGE_LIMIT verified'
+            Assert-Equal $stA.Sent 1 'QT same-turn transition sends once'
+            Assert-Equal $stA.Target $mt1.ThreadId 'QT same-turn keeps Thread A'
+            Assert-Equal $stA.Turn $mt1.UnfinishedTurnId 'QT same-turn keeps original TurnId'
+        } elseif ($scA -eq 'quotaZeroTasksCompleted') {
+            Assert-Equal $resA.Status 'SWITCH_AND_RESTART_VERIFIED' 'QT 0 tasks switches and restarts cleanly'
+            Assert-Equal $mA.State.SwitchCalls 1 'QT 0 tasks invoked switch once'
+            Assert-Equal $mA.State.RestartCalls 1 'QT 0 tasks restarted once'
+            Assert-Equal $stA.Sent 0 'QT 0 tasks does not send continuation'
+            Assert-True (!(Read-AutoSwitchLatchFile $pA.LatchFilePath).IsLocked) 'QT 0 tasks leaves latch clear'
+        } else {
+            Assert-Equal $resA.Status 'UNKNOWN_LOCKED' 'Wrong-turn transition locks after switch'
+            Assert-Equal $mA.State.SwitchCalls 1 'Wrong-turn transition occurred after switch'
+            Assert-Equal $mA.State.RestartCalls 0 'Wrong-turn transition blocks restart'
+            Assert-Equal $stA.Sent 0 'Wrong-turn transition sends nothing'
+            Assert-True (Read-AutoSwitchLatchFile $pA.LatchFilePath).IsLocked 'Wrong-turn transition leaves latch locked'
+        }
+    }
 
     Write-Output "ALL $($script:PassedAssertions) AUTO-SWITCH-AND-RESTART PIPELINE OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CC SWITCH OR CODEX TOUCHED)."
     exit 0

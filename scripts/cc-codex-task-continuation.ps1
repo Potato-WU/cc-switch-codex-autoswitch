@@ -540,9 +540,23 @@ function Test-CcExecContext($Task) {
 
 function Test-CcSameOpenTurn($Original,$Current) {
     if ($null -eq $Current -or !(Test-CcThreadId $Original.ThreadId) -or !$Original.UnfinishedTurnId) { return $false }
-    return ($Current.ThreadId -ceq $Original.ThreadId -and $Current.Originator -ceq 'Codex Desktop' -and
-            $Current.UnfinishedTurnId -ceq $Original.UnfinishedTurnId -and $Current.State -ceq $Original.State -and
-            $Current.FileLength -ge $Original.FileLength -and $Current.State -cin @('IN_PROGRESS','FAILED_USAGE_LIMIT','ABORTED_OR_ERROR'))
+    if ($Current.ThreadId -cne $Original.ThreadId -or $Current.Originator -cne 'Codex Desktop' -or
+        ![string]::Equals($Current.UnfinishedTurnId,$Original.UnfinishedTurnId,[StringComparison]::Ordinal) -or
+        ![string]::Equals($Current.RolloutPath,$Original.RolloutPath,[StringComparison]::OrdinalIgnoreCase) -or
+        $Current.FileLength -lt $Original.FileLength -or
+        $Current.State -cnotin @('IN_PROGRESS','FAILED_USAGE_LIMIT','ABORTED_OR_ERROR')) {
+        return $false
+    }
+    if ($Current.State -ceq $Original.State) {
+        return ($Current.LastEventTimestampUtc -eq $Original.LastEventTimestampUtc)
+    }
+    if ($Original.State -ceq 'IN_PROGRESS' -and $Current.State -ceq 'FAILED_USAGE_LIMIT') {
+        if ($Original.PSObject.Properties['LastStartedTsUtc'] -and $Original.LastStartedTsUtc -is [datetime]) {
+            if (!$Current.PSObject.Properties['LastStartedTsUtc'] -or $Current.LastStartedTsUtc -ne $Original.LastStartedTsUtc) { return $false }
+        }
+        return ($Current.LastEventTimestampUtc -ge $Original.LastEventTimestampUtc)
+    }
+    return $false
 }
 
 function New-CcTurnReceipt([string]$Directory,$Task) {
@@ -723,7 +737,11 @@ function Invoke-CodexTaskContinuationCore {
 
         if ($null -eq $execRes -or (-not [bool]$execRes.InvokedOk)) {
             $allVerified = $false
-            if ($firstFailureCode -eq '') { $firstFailureCode = 'CONTINUATION_EXEC_FAILED' }
+            if (!$firstFailureCode) {
+                $firstFailureCode = 'CONTINUATION_EXEC_FAILED'
+                if ($null -ne $execRes -and $execRes.PSObject.Properties['ReasonCode'] -and
+                    [string]$execRes.ReasonCode -cmatch '^DESKTOP_[A-Z_]{1,60}$') { $firstFailureCode = $execRes.ReasonCode }
+            }
             $dt = if ($null -ne $execRes) { [string]$execRes.Detail } else { 'Continuation executor returned failure.' }
             $reports.Add([pscustomobject]@{
                 ThreadId  = [string]$task.ThreadId
@@ -851,6 +869,89 @@ function Get-CodexThreadNameFromIndex {
     return $foundName
 }
 
+function Get-CodexSessionIndexLatestTitles {
+    param(
+        [AllowNull()][string]$CodexHome = '',
+        [AllowEmptyCollection()][string[]]$IndexLines = $null
+    )
+    $map = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if ($null -ne $IndexLines) {
+        foreach ($line in $IndexLines) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try {
+                $obj = $line | ConvertFrom-Json
+                if ($obj.PSObject.Properties['id'] -and $obj.PSObject.Properties['thread_name']) {
+                    $idVal = ([string]$obj.id).Trim()
+                    $nmVal = ([string]$obj.thread_name).Trim()
+                    if ($idVal -and $nmVal) { $map[$idVal] = $nmVal }
+                }
+            } catch {}
+        }
+        return $map
+    }
+    if ([string]::IsNullOrWhiteSpace($CodexHome)) { return $map }
+    $idxPath = Join-Path $CodexHome 'session_index.jsonl'
+    if (-not (Test-Path -LiteralPath $idxPath)) { return $map }
+    $fs = [System.IO.FileStream]::new(
+        $idxPath,
+        [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Read,
+        [System.IO.FileShare]::ReadWrite
+    )
+    try {
+        $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+        try {
+            while ($null -ne ($line = $sr.ReadLine())) {
+                if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                try {
+                    $obj = $line | ConvertFrom-Json
+                    if ($obj.PSObject.Properties['id'] -and $obj.PSObject.Properties['thread_name']) {
+                        $idVal = ([string]$obj.id).Trim()
+                        $nmVal = ([string]$obj.thread_name).Trim()
+                        if ($idVal -and $nmVal) { $map[$idVal] = $nmVal }
+                    }
+                } catch {}
+            }
+        } finally {
+            $sr.Dispose()
+        }
+    } finally {
+        $fs.Dispose()
+    }
+    return $map
+}
+
+function Test-CodexThreadTitleUniqueInIndex {
+    param(
+        [Parameter(Mandatory = $true)][string]$ThreadId,
+        [Parameter(Mandatory = $true)][string]$ExpectedTitle,
+        [AllowNull()][string]$ActualUiTitle = '',
+        [AllowNull()][hashtable]$TitlesById = $null,
+        [AllowNull()][string]$CodexHome = ''
+    )
+    if (!(Test-CcThreadId $ThreadId) -or [string]::IsNullOrWhiteSpace($ExpectedTitle)) { return $false }
+    $map = if ($null -ne $TitlesById) {
+        $TitlesById
+    } elseif (-not [string]::IsNullOrWhiteSpace($CodexHome)) {
+        Get-CodexSessionIndexLatestTitles -CodexHome $CodexHome
+    } else {
+        return $false
+    }
+    if ($map.Count -eq 0 -or (-not $map.ContainsKey($ThreadId))) { return $false }
+    if (-not (Test-DesktopThreadTitleMatches -ExpectedTitle $ExpectedTitle -ActualTitle ([string]$map[$ThreadId]))) { return $false }
+    foreach ($otherId in $map.Keys) {
+        if ([string]::Equals([string]$otherId, $ThreadId, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $otherTitle = [string]$map[$otherId]
+        if ([string]::IsNullOrWhiteSpace($otherTitle)) { continue }
+        if ((Test-DesktopThreadTitleMatches -ExpectedTitle $ExpectedTitle -ActualTitle $otherTitle) -or
+            (Test-DesktopThreadTitleMatches -ExpectedTitle $otherTitle -ActualTitle $ExpectedTitle) -or
+            ((-not [string]::IsNullOrWhiteSpace($ActualUiTitle)) -and (Test-DesktopThreadTitleMatches -ExpectedTitle $otherTitle -ActualTitle $ActualUiTitle))) {
+            return $false
+        }
+    }
+    return $true
+}
+
 function Test-DesktopThreadTitleMatches {
     param(
         [AllowNull()][string]$ExpectedTitle,
@@ -903,13 +1004,97 @@ function Test-CcRootCmdMatchesThreadDeepLink {
     return ($RootCommandLine -match $pat)
 }
 
+function Resolve-CcUiThreadIdState {
+    param([AllowEmptyCollection()][string[]]$AutomationIds)
+    # Tier-1 proof: exact identifier on this element's live ancestor chain.
+    $resolved = ''
+    foreach ($id in $AutomationIds) {
+        if ([string]::IsNullOrWhiteSpace($id)) { continue }
+        if ($id -notmatch '^(?:thread-|codex://threads/)?([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\z') {
+            if ($id -match '^(?:thread-|codex://threads/)') {
+                return [pscustomobject]@{ Status = 'CONFLICT'; ThreadId = '' }
+            }
+            continue
+        }
+        $candidate = $Matches[1].ToLowerInvariant()
+        if (!(Test-CcThreadId $candidate) -or ($resolved -and $resolved -cne $candidate)) {
+            return [pscustomobject]@{ Status = 'CONFLICT'; ThreadId = '' }
+        }
+        $resolved = $candidate
+    }
+    if ($resolved) {
+        return [pscustomobject]@{ Status = 'MATCHED'; ThreadId = $resolved }
+    }
+    return [pscustomobject]@{ Status = 'NONE'; ThreadId = '' }
+}
+
+function Resolve-CcUiThreadId {
+    param([AllowEmptyCollection()][string[]]$AutomationIds)
+    return [string](Resolve-CcUiThreadIdState -AutomationIds $AutomationIds).ThreadId
+}
+
+function Get-CcLiveElementThreadIdState($Element,$Root) {
+    if ($null -eq $Element -or $null -eq $Root) {
+        return [pscustomobject]@{ Status = 'CONFLICT'; ThreadId = '' }
+    }
+    $chain = [Collections.Generic.List[string]]::new()
+    $rootRid = $Root.GetRuntimeId() -join '.'
+    if (!$rootRid) {
+        return [pscustomobject]@{ Status = 'CONFLICT'; ThreadId = '' }
+    }
+    $node = $Element
+    for ($depth = 0; $depth -lt 48 -and $null -ne $node; $depth++) {
+        if (($node.GetRuntimeId() -join '.') -ceq $rootRid) {
+            return (Resolve-CcUiThreadIdState -AutomationIds $chain.ToArray())
+        }
+        $chain.Add([string]$node.Current.AutomationId)
+        $node = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($node)
+    }
+    return [pscustomobject]@{ Status = 'CONFLICT'; ThreadId = '' }
+}
+
+function Get-CcLiveElementThreadId($Element,$Root) {
+    return [string](Get-CcLiveElementThreadIdState $Element $Root).ThreadId
+}
+
+function Test-CcEditorTier2Proven($Snapshot) {
+    return ($null -ne $Snapshot -and
+        (-not $Snapshot.PSObject.Properties['ThreadId'] -or [string]::IsNullOrWhiteSpace([string]$Snapshot.ThreadId)) -and
+        $Snapshot.PSObject.Properties['UiThreadState'] -and ([string]$Snapshot.UiThreadState -ceq 'NONE') -and
+        $Snapshot.PSObject.Properties['DeepLinkVerified'] -and [bool]$Snapshot.DeepLinkVerified -and
+        $Snapshot.PSObject.Properties['TitleUniqueInIndex'] -and [bool]$Snapshot.TitleUniqueInIndex)
+}
+
+function Test-CcSendControlCompatible($Snapshot,[string]$ThreadId) {
+    if ($null -eq $Snapshot -or $Snapshot.SendButtonCount -gt 1) { return $false }
+    if ($Snapshot.SendButtonCount -eq 0) { return $true }
+    if (Test-CcEditorTier2Proven $Snapshot) {
+        if ($Snapshot.PSObject.Properties['SendUiThreadState'] -and ([string]$Snapshot.SendUiThreadState -ceq 'CONFLICT')) { return $false }
+        $sTid = if ($Snapshot.PSObject.Properties['SendThreadId']) { [string]$Snapshot.SendThreadId } else { '' }
+        return ([string]::IsNullOrWhiteSpace($sTid) -or [string]::Equals($sTid,$ThreadId,[StringComparison]::OrdinalIgnoreCase))
+    }
+    return ($Snapshot.PSObject.Properties['SendThreadId'] -and
+        [string]::Equals([string]$Snapshot.SendThreadId,$ThreadId,[StringComparison]::OrdinalIgnoreCase))
+}
+
+function Test-CcSendIdentity($Snapshot,[string]$ThreadId) {
+    return ($null -ne $Snapshot -and $Snapshot.SendButtonCount -eq 1 -and
+        $Snapshot.SendButtonEnabled -and (Test-CcSendControlCompatible $Snapshot $ThreadId))
+}
+
 function Test-CcEditorIdentity($Snapshot,[string]$ThreadId,[string]$Title,[string]$Editor) {
-    return ($null -ne $Snapshot -and !$Snapshot.LockedByOtherApp -and
-        $Snapshot.ComposerCount -eq 1 -and $Snapshot.ComposerEnabled -and !$Snapshot.ComposerReadOnly -and
-        (Test-DesktopThreadTitleMatches $Title $Snapshot.ThreadTitle) -and
-        $Snapshot.PSObject.Properties['ThreadId'] -and $Snapshot.ThreadId -ceq $ThreadId -and
-        $Snapshot.PSObject.Properties['ComposerId'] -and ![string]::IsNullOrWhiteSpace($Snapshot.ComposerId) -and
-        (!$Editor -or $Snapshot.ComposerId -ceq $Editor))
+    if ($null -eq $Snapshot -or $Snapshot.LockedByOtherApp -or
+        $Snapshot.ComposerCount -ne 1 -or !$Snapshot.ComposerEnabled -or $Snapshot.ComposerReadOnly -or
+        !(Test-DesktopThreadTitleMatches $Title $Snapshot.ThreadTitle) -or
+        !$Snapshot.PSObject.Properties['ComposerId'] -or [string]::IsNullOrWhiteSpace($Snapshot.ComposerId) -or
+        ($Editor -and $Snapshot.ComposerId -cne $Editor)) {
+        return $false
+    }
+    $tier1 = $Snapshot.PSObject.Properties['ThreadId'] -and
+        [string]::Equals([string]$Snapshot.ThreadId,$ThreadId,[StringComparison]::OrdinalIgnoreCase) -and
+        (-not $Snapshot.PSObject.Properties['UiThreadState'] -or [string]$Snapshot.UiThreadState -cne 'CONFLICT')
+    if ($tier1) { return $true }
+    return (Test-CcEditorTier2Proven $Snapshot)
 }
 
 function Invoke-CodexDesktopUiSendCore {
@@ -947,8 +1132,18 @@ function Invoke-CodexDesktopUiSendCore {
             $lastReason = 'DESKTOP_COMPOSER_NOT_READY'
             $lastDetail = "Codex Desktop ProseMirror composer not uniquely ready (count=$($snap.ComposerCount), enabled=$($snap.ComposerEnabled))."
         } elseif (!(Test-CcEditorIdentity $snap $ExpectedThreadId $ExpectedTitle '')) {
-            $lastReason = 'DESKTOP_THREAD_UNPROVEN'
-            $lastDetail = 'Could not bind the editor to the requested UUID.'
+            if ($snap.PSObject.Properties['UiThreadState'] -and ([string]$snap.UiThreadState -ceq 'NONE') -and
+                $snap.PSObject.Properties['DeepLinkVerified'] -and [bool]$snap.DeepLinkVerified -and
+                $snap.PSObject.Properties['TitleUniqueInIndex'] -and (-not [bool]$snap.TitleUniqueInIndex)) {
+                $lastReason = 'DESKTOP_TITLE_AMBIGUOUS'
+                $lastDetail = 'Another thread in session_index.jsonl collides with this title; refusing Tier-2 send.'
+            } else {
+                $lastReason = 'DESKTOP_THREAD_UNPROVEN'
+                $lastDetail = 'Could not bind the editor to the requested UUID.'
+            }
+        } elseif (!(Test-CcSendControlCompatible $snap $ExpectedThreadId)) {
+            $lastReason = 'DESKTOP_SEND_UNPROVEN'
+            $lastDetail = 'Send control has no unique binding to this editor thread.'
         } elseif ([string]$snap.ComposerTextTrimmed -cne '') {
             return [pscustomobject]@{
                 InvokedOk  = $false
@@ -974,7 +1169,8 @@ function Invoke-CodexDesktopUiSendCore {
 
     $editor = [string]$snap.ComposerId
     $fresh = & $SnapshotProvider
-    if (!(Test-CcEditorIdentity $fresh $ExpectedThreadId $ExpectedTitle $editor) -or $fresh.ComposerTextTrimmed -cne '') {
+    if (!(Test-CcEditorIdentity $fresh $ExpectedThreadId $ExpectedTitle $editor) -or $fresh.ComposerTextTrimmed -cne '' -or
+        !(Test-CcSendControlCompatible $fresh $ExpectedThreadId)) {
         return [pscustomobject]@{ InvokedOk=$false; ReasonCode='DESKTOP_STATE_CHANGED'; Detail='Editor changed before injection.' }
     }
     try {
@@ -985,9 +1181,10 @@ function Invoke-CodexDesktopUiSendCore {
             if (!(Test-CcEditorIdentity $post $ExpectedThreadId $ExpectedTitle $editor) -or
                 $post.ComposerTextTrimmed -cne $PromptText) { throw 'EDITOR_CHANGED' }
             if ($post.SendButtonCount -eq 1 -and $post.SendButtonEnabled) {
+                if (!(Test-CcSendIdentity $post $ExpectedThreadId)) { break }
                 $last = & $SnapshotProvider
                 if (!(Test-CcEditorIdentity $last $ExpectedThreadId $ExpectedTitle $editor) -or
-                    $last.ComposerTextTrimmed -cne $PromptText -or $last.SendButtonCount -ne 1 -or !$last.SendButtonEnabled) { throw 'SEND_CHANGED' }
+                    $last.ComposerTextTrimmed -cne $PromptText -or !(Test-CcSendIdentity $last $ExpectedThreadId)) { throw 'SEND_CHANGED' }
                 & $InvokeSendButton $editor $PromptText
                 return [pscustomobject]@{ InvokedOk=$true; ReasonCode='OK'; Detail='Submitted once. Awaiting rollout evidence.' }
             }
@@ -1134,16 +1331,20 @@ function Invoke-LiveCodexDesktopUiResume {
     $zhSendBtn     = -join @([char]0x53D1, [char]0x9001)
     $zhChatToolbar = -join @([char]0x804A, [char]0x5929, [char]0x5DE5, [char]0x5177, [char]0x680F)
 
+    $deepLinkVerified = Test-CcRootCmdMatchesThreadDeepLink -RootCommandLine $rootCmdLine -ThreadId $threadId
+    $titlesById = Get-CodexSessionIndexLatestTitles -CodexHome $codexHome
+
     $stateBox = @{
         RenderHwnd       = $renderHwnd
-        RootCommandLine  = $rootCmdLine
+        DeepLinkVerified = $deepLinkVerified
+        TitlesById       = $titlesById
         LastEditEl       = $null
         LastSendBtnEl    = $null
-        ThreadId         = $threadId
     }
 
-    $titleMatchFn   = Get-Command Test-DesktopThreadTitleMatches -CommandType Function
-    $cmdLinkMatchFn = Get-Command Test-CcRootCmdMatchesThreadDeepLink -CommandType Function
+    $titleUniqueFn = Get-Command Test-CodexThreadTitleUniqueInIndex -CommandType Function
+    $checkSendCompat = Get-Command Test-CcSendControlCompatible -CommandType Function
+
 
     $snapshotProvider = {
         try {
@@ -1183,6 +1384,7 @@ function Invoke-LiveCodexDesktopUiResume {
 
             # Navigation is never inferred from a matching sidebar title.
             $verifiedTid = ''
+            $uiThreadState = 'NONE'
             $editorRid = ''
 
             # Locate unique ProseMirror Edit control (class toggles between "ProseMirror" and "ProseMirror ProseMirror-focused")
@@ -1205,21 +1407,9 @@ function Invoke-LiveCodexDesktopUiResume {
             if ($compCount -eq 1) {
                 $ed = $pmEdits[0]
                 $editorRid = $ed.GetRuntimeId() -join '.'
-                # Prefer exact thread AutomationId on editor's ancestor chain if UI exposes it;
-                # otherwise require BOTH exact OS single-instance deep-link launch (codex://threads/<UUID>)
-                # AND exact toolbar thread title match (never guessing from sidebar or mismatched windows).
-                $node = $ed
-                $proof = @($threadId,('thread-' + $threadId),('codex://threads/' + $threadId))
-                for ($j = 0; $j -lt 32 -and $null -ne $node; $j++) {
-                    if ([string]$node.Current.AutomationId -cin $proof) { $verifiedTid = $threadId; break }
-                    if ($node.Current.NativeWindowHandle -eq $rHwnd.ToInt64()) { break }
-                    $node = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($node)
-                }
-                if ($verifiedTid -eq '' -and
-                    (& $cmdLinkMatchFn ([string]$stateBox.RootCommandLine) $threadId) -and
-                    (& $titleMatchFn $expectedTitle $uiTitle)) {
-                    $verifiedTid = $threadId
-                }
+                $edState = Get-CcLiveElementThreadIdState $ed $rootEl
+                $verifiedTid = [string]$edState.ThreadId
+                $uiThreadState = [string]$edState.Status
                 $stateBox.LastEditEl = $ed
                 $compEnabled = [bool]$ed.Current.IsEnabled -and (-not [bool]$ed.Current.IsOffscreen)
                 $vpObj = $null
@@ -1255,22 +1445,33 @@ function Invoke-LiveCodexDesktopUiResume {
             }
             $sendCount = $visSends.Count
             $sendEnabled = $false
+            $sendTid = ''
+            $sendUiState = 'NONE'
             $stateBox.LastSendBtnEl = $null
             if ($sendCount -eq 1) {
                 $sb1 = $visSends[0]
+                $sbState = Get-CcLiveElementThreadIdState $sb1 $rootEl
+                $sendTid = [string]$sbState.ThreadId
+                $sendUiState = [string]$sbState.Status
                 $stateBox.LastSendBtnEl = $sb1
                 $sendEnabled = [bool]$sb1.Current.IsEnabled
             }
+            $titleUnique = & $titleUniqueFn -ThreadId $threadId -ExpectedTitle $expectedTitle -ActualUiTitle $uiTitle -TitlesById $stateBox.TitlesById
 
             return [pscustomobject]@{
                 ComposerId          = $editorRid
                 ThreadId            = $verifiedTid
+                UiThreadState       = $uiThreadState
+                DeepLinkVerified    = [bool]$stateBox.DeepLinkVerified
+                TitleUniqueInIndex  = [bool]$titleUnique
                 LockedByOtherApp    = $isLocked
                 ThreadTitle         = $uiTitle
                 ComposerCount       = $compCount
                 ComposerEnabled     = $compEnabled
                 ComposerReadOnly    = $compReadOnly
                 ComposerTextTrimmed = $compText
+                SendThreadId        = $sendTid
+                SendUiThreadState   = $sendUiState
                 SendButtonCount     = $sendCount
                 SendButtonEnabled   = $sendEnabled
             }
@@ -1286,9 +1487,14 @@ function Invoke-LiveCodexDesktopUiResume {
         $check = & $snapshotProvider
         if (!(& $checkIdentity $check $threadId $expectedTitle $editor) -or $check.ComposerTextTrimmed -cne $previous) { throw 'EDITOR_CHANGED' }
         $ed = $stateBox.LastEditEl
-        # Freshly launched Codex Desktop ProseMirror requires focus before ValuePattern.SetValue
+        # Focusing can navigate or replace the editor. Re-read identity and draft afterwards.
         try { $ed.SetFocus() } catch {}
         Start-Sleep -Milliseconds 150
+        $check = & $snapshotProvider
+        if (!(& $checkIdentity $check $threadId $expectedTitle $editor) -or
+            $check.ComposerTextTrimmed -cne $previous) { throw 'EDITOR_CHANGED' }
+        if ($txt -and !(& $checkSendCompat $check $threadId)) { throw 'SEND_IDENTITY_CHANGED' }
+        $ed = $stateBox.LastEditEl
         $vp = $ed.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
         $curAfterFocus = ([string]$vp.Current.Value).TrimEnd([char]13,[char]10)
         if ($vp.Current.IsReadOnly -or $curAfterFocus -cne $previous) { throw 'DRAFT_CHANGED' }
@@ -1300,9 +1506,21 @@ function Invoke-LiveCodexDesktopUiResume {
         if (!(Test-CcSameOpenTurn $Task (Get-CodexRolloutLifecycleState $Task.RolloutPath))) { throw 'TURN_CHANGED' }
         $check = & $snapshotProvider
         if (!(& $checkIdentity $check $threadId $expectedTitle $editor) -or $check.ComposerTextTrimmed -cne $text -or
-            $check.SendButtonCount -ne 1 -or !$check.SendButtonEnabled) { throw 'SEND_CHANGED' }
+            !(Test-CcSendIdentity $check $threadId)) { throw 'SEND_CHANGED' }
         $sb = $stateBox.LastSendBtnEl
         $ip = $sb.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $render = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$stateBox.RenderHwnd)
+        $sbLiveState = Get-CcLiveElementThreadIdState $sb $render
+        $edLiveState = Get-CcLiveElementThreadIdState $stateBox.LastEditEl $render
+        if ($sbLiveState.Status -ceq 'CONFLICT' -or $edLiveState.Status -ceq 'CONFLICT') { throw 'SEND_IDENTITY_CHANGED' }
+        if (($sbLiveState.ThreadId -and $sbLiveState.ThreadId -ine $threadId) -or
+            ($edLiveState.ThreadId -and $edLiveState.ThreadId -ine $threadId)) { throw 'SEND_IDENTITY_CHANGED' }
+        if ($check.ThreadId -ieq $threadId -and ($edLiveState.ThreadId -ine $threadId -or $sbLiveState.ThreadId -ine $threadId)) {
+            throw 'SEND_IDENTITY_CHANGED'
+        }
+        $vp = $stateBox.LastEditEl.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        if ($vp.Current.IsReadOnly -or ([string]$vp.Current.Value).TrimEnd([char]13,[char]10) -cne $text -or
+            !$sb.Current.IsEnabled -or $sb.Current.IsOffscreen) { throw 'DRAFT_OR_SEND_CHANGED' }
         $ip.Invoke()
     }
 
@@ -1322,7 +1540,8 @@ function Invoke-LiveCodexDesktopUiResume {
     if (-not [bool]$uiRes.InvokedOk) {
         return [pscustomobject]@{
             InvokedOk = $false
-            Detail    = "$($uiRes.ReasonCode):$($uiRes.Detail)"
+            ReasonCode = $uiRes.ReasonCode
+            Detail     = "$($uiRes.ReasonCode):$($uiRes.Detail)"
         }
     }
 

@@ -152,6 +152,46 @@ try {
     $s2A = Inspect-RolloutLinesForQuotaTrigger -Lines @($ln90) -ThreadId 'tid-1' -Originator 'Codex Desktop' -Config $cfgLe10 -NowUtc $nowUtc
     Assert-True $s2A.Triggered '2A: 90% used (10% rem) triggers <= 10%'
     Assert-Equal $s2A.SignalType 'QUOTA_THRESHOLD_REACHED' '2A: signal type'
+    $kt = 'QT.' + $s2A.EventUtc.Ticks + '.' + (Get-CcLimitEventKey 'tid-1' 'QT:' $s2A.EventUtc)
+    Assert-Equal $s2A.TriggerEventKey $kt 'Quota uses the exact originating thread and timestamp'
+    $foreign = Inspect-RolloutLinesForQuotaTrigger @($ln90) 'tid-2' 'Codex Desktop' $cfgLe10 $nowUtc
+    Assert-True ($foreign.TriggerEventKey -cne $kt) 'Different thread cannot reuse the same quota key'
+    $withTurn = $ln90 | ConvertFrom-Json
+    $withTurn.payload | Add-Member -NotePropertyName turn_id -NotePropertyValue 'fake-turn'
+    $withSignal = Inspect-RolloutLinesForQuotaTrigger @(($withTurn | ConvertTo-Json -Depth 8 -Compress)) 'tid-1' 'Codex Desktop' $cfgLe10 $nowUtc
+    $turnKey = 'QT.' + $s2A.EventUtc.Ticks + '.' + (Get-CcLimitEventKey 'tid-1' 'QT:fake-turn' $s2A.EventUtc)
+    Assert-Equal $withSignal.TriggerEventKey $turnKey 'Quota event carries the original turn if present'
+    Assert-True ($withSignal.TriggerEventKey -cne $kt) 'Known turn cannot downgrade to thread-only matching'
+    Assert-True ($withSignal.TriggerEventKey -notmatch 'tid-1|fake-turn') 'Event key contains no clear-text identifier'
+    # Exercise the production watcher -> pipeline event key contract with fake data only.
+    & {
+        . (Join-Path $scriptsDir 'cc-codex-auto-switch-and-restart.ps1') -LoadFunctionsOnly
+        $account = 'aaaabbbbcccc'
+        $tid = '11111111-1111-1111-1111-111111111111'
+        $other = '22222222-2222-2222-2222-222222222222'
+        $item = [pscustomobject]@{ThreadId=$tid; State='IN_PROGRESS'; UnfinishedTurnId='fake-turn'
+            LastEventTimestampUtc=$nowUtc.AddSeconds(-30); LimitAccountHash=$account}
+        foreach ($sample in @($ln90, ($withTurn | ConvertTo-Json -Depth 8 -Compress))) {
+            $signal = Inspect-RolloutLinesForQuotaTrigger @($sample) $tid 'Codex Desktop' $cfgLe10 $nowUtc
+            $wrong = $item.PSObject.Copy()
+            $wrong.ThreadId = $other
+            Assert-True (Test-CcTaskEvent $item $signal.TriggerEventKey $nowUtc ([datetime]::MinValue) $account) 'Quota key accepted by consumer for A'
+            Assert-True (!(Test-CcTaskEvent $wrong $signal.TriggerEventKey $nowUtc ([datetime]::MinValue) $account)) 'Quota key rejects B'
+            Assert-True (!(Test-CcTaskEvent $item $signal.TriggerEventKey $nowUtc $nowUtc $account)) 'Quota key predating switch rejected'
+            Assert-True (!(Test-CcTaskEvent $item $signal.TriggerEventKey $nowUtc.AddSeconds(121) ([datetime]::MinValue) $account)) 'Expired quota key rejected'
+        }
+        $item.UnfinishedTurnId='other-turn'
+        Assert-True (!(Test-CcTaskEvent $item $signal.TriggerEventKey $nowUtc ([datetime]::MinValue) $account)) 'Same UUID, different quota turn rejected'
+        $ul = Inspect-RolloutLinesForQuotaTrigger @((New-UsageLimitLine $freshTs 'fake-turn')) $tid 'Codex Desktop' $cfgLe10 $nowUtc
+        $item.State='FAILED_USAGE_LIMIT'
+        $item.LastEventTimestampUtc=$ul.EventUtc
+        Assert-True (!(Test-CcTaskEvent $item $ul.DedupKey $nowUtc ([datetime]::MinValue) $account)) 'Different limit turn rejected'
+        $item.UnfinishedTurnId='fake-turn'
+        Assert-True (Test-CcTaskEvent $item $ul.DedupKey $nowUtc ([datetime]::MinValue) $account) 'Original limit turn identified'
+        Assert-True (!(Test-CcTaskEvent $item $ul.DedupKey $nowUtc ([datetime]::MinValue) 'dddddddddddd')) 'Other account rejected'
+        $item.ThreadId=$other
+        Assert-True (!(Test-CcTaskEvent $item $ul.DedupKey $nowUtc ([datetime]::MinValue) $account)) 'Other thread cannot claim limit event'
+    }
 
     $s2B = Inspect-RolloutLinesForQuotaTrigger -Lines @($ln90) -ThreadId 'tid-1' -Originator 'Codex Desktop' -Config $cfgLt10 -NowUtc $nowUtc
     Assert-True (-not $s2B.Triggered) '2B: 90% used (10% rem) does NOT trigger < 10%'

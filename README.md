@@ -68,9 +68,9 @@ cc-switch-codex-autoswitch/
 │   ├── cc-candidate-refresh-windowfix.readonly.ps1 # 授权中心 ChatGPT 分组候选刷新与排序（只读）
 │   └── cc-codex-card-switch-windowfix.probe.ps1    # 身份绑定单次 Invoke 切卡探针
 └── tests/
-    ├── cc-codex-scheme-c.offline.tests.ps1              # 80 项断言（含真实临时目录 FSW、并发日志轮转与失败升级）
-    ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 124 项断言（含 MultiTaskPolicy Block/ResumeLatest）
-    ├── cc-codex-task-continuation.offline.tests.ps1     # 120 项断言（含 64 MiB 尾扫与反引号标题兼容）
+    ├── cc-codex-scheme-c.offline.tests.ps1              # 98 项断言（含事件源键契约、FSW、并发轮转与失败升级）
+    ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 241 项断言（含精确时间戳、辅运行时/conhost、同轮次演进与事件绑定）
+    ├── cc-codex-task-continuation.offline.tests.ps1     # 191 项断言（含双层 UIA/深链/同名冲突拦截、64 MiB 尾扫与反引号标题兼容）
     ├── cc-codex-candidate-card-map.readonly.offline.tests.ps1 # 67 项断言
     └── cc-codex-card-switch-windowfix.probe.offline.tests.ps1 # 65 项断言
 ```
@@ -105,7 +105,7 @@ cd cc-switch-codex-autoswitch
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
 ```
 
-预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**456 项断言**）。
+预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**662 项断言**）。
 
 ### 3. 初始化配置并创建桌面快捷方式
 
@@ -188,7 +188,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-
 ## 安全红线与已知边界
 
 - **零凭据接触**：全仓库脚本从不读取 `auth.json`、令牌或密钥；日志自动将邮箱格式脱敏为 `[REDACTED_ACCOUNT]`。
-- **绝不按进程名盲杀**：重启桌面端仅针对通过 `InstallLocation + SessionId + CreationDate(±2s)` 核验的非保护句柄；VS Code、Skydive、Windows 沙箱服务、Chrome 原生宿主严格隔离保护。
+- **绝不按进程名盲杀**：重启桌面端前会预固定句柄并逐成员校验 `InstallLocation`/`OpenAI.CodexPrimaryRuntime`（辅运行时）、`System32\conhost.exe`（仅被动等待自动回收，不主动 `Kill`）、`SessionId` 与精确 CIM 创建时间戳（微秒/毫秒截断比对，无 `±2s` 模糊窗口）；VS Code、Skydive、Windows 沙箱服务、Chrome 原生宿主严格隔离保护。
+- **双层无锁续接与事件源绑定**：`TriggerEventKey` 绑定触发源线程与轮次（允许运行中同轮次自然演进到 `FAILED_USAGE_LIMIT`）；桌面接续优先验证 UIA 祖先链 UUID（冲突必拒），当当前 Desktop 未暴露 UUID 时回退为**本轮深链启动 + 工具栏标题匹配 + `session_index.jsonl` 同名/截断碰撞唯一性校验**。
 - **Fail-Closed 持久锁存**：任何窗口歧义、快照漂移、切卡失败/结果未知、重启异常均会落盘锁存并立即停止，绝不自动重试；仅限人工核实后解除。
 - **系统托盘隐藏边界**：CC Switch 若被**隐藏到系统托盘**（而非普通最小化），UIA 树不可见，脚本会安全中止并等待下次触发或人工恢复窗口。
 - **旧版管理员计划任务迁移（常见问题）**：若本机此前曾以管理员权限注册过同名计划任务 `CC Switch 五小时额度检查`，在控制中心点击「启用 / 更新定时」时会触发防误改保护并提示：

@@ -237,7 +237,13 @@ function Inspect-RolloutLinesForQuotaTrigger {
                             if ($null -ne $bestSignal -and $bestSignal.SignalType -ceq 'USAGE_LIMIT_EXCEEDED') { continue }
                             if (Test-WatcherRemainingTriggers -RemainingPercent $rem -ThresholdPercent ([int]$Config.QuotaThresholdPercent) -Operator ([string]$Config.QuotaThresholdOperator)) {
                                 $opSym = if ([string]$Config.QuotaThresholdOperator -ceq 'LessThanOrEqual') { '<=' } else { '<' }
+                                $turnTag = 'QT:'
+                                if ($obj.payload.PSObject.Properties['turn_id'] -and $obj.payload.turn_id) {
+                                    $turnTag += [string]$obj.payload.turn_id
+                                }
+                                $sourceKey = 'QT.' + $evUtc.Ticks + '.' + (Get-CcLimitEventKey $ThreadId $turnTag $evUtc)
                                 $bestSignal = [pscustomobject]@{
+                                    TriggerEventKey  = $sourceKey
                                     Triggered        = $true
                                     SignalType       = 'QUOTA_THRESHOLD_REACHED'
                                     Reason           = "Primary 5h remaining=${rem}% triggered custom threshold ($opSym $($Config.QuotaThresholdPercent)%)."
@@ -548,9 +554,13 @@ try {
                 )
                 if ([string]$sig.SignalType -ceq 'USAGE_LIMIT_EXCEEDED') {
                     $pArgs += @('-BypassQuotaGateOnRecentUsageLimit','-TriggerEventKey',([string]$sig.DedupKey))
+                } elseif ($sig.SignalType -ceq 'QUOTA_THRESHOLD_REACHED') {
+                    $pArgs += @('-TriggerEventKey',([string]$sig.TriggerEventKey))
+                } else {
+                    throw 'UNKNOWN_SIGNAL_TYPE'
                 }
                 if ([string]$cfg.ContinuationMode -cne 'DetectOnly') {
-                    $pArgs += @('-AutoContinueTasks', '-ContinuationMode', ([string]$cfg.ContinuationMode), '-MultiTaskPolicy', 'ResumeLatest')
+                    $pArgs += @('-AutoContinueTasks', '-ContinuationMode', ([string]$cfg.ContinuationMode), '-MultiTaskPolicy', 'Block')
                 }
                 if ([bool]$cfg.IncludeAbortedTasks)      { $pArgs += '-IncludeAbortedTasks' }
                 if ([bool]$cfg.RestoreWindowIfMinimized) { $pArgs += '-RestoreWindowIfMinimized' }
