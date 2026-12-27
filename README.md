@@ -83,8 +83,8 @@ cc-switch-codex-autoswitch/
 ### 1. 克隆仓库
 
 ```powershell
-git clone https://github.com/<你的用户名>/<你的仓库名>.git
-cd <你的仓库名>
+git clone https://github.com/Potato-WU/cc-switch-codex-autoswitch.git
+cd cc-switch-codex-autoswitch
 ```
 
 ### 2. 运行离线自检（强烈推荐）
