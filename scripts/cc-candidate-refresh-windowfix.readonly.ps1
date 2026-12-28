@@ -6,7 +6,7 @@
 # Read-only quota refresh only: never switches accounts, edits cards, saves credentials, or restarts.
 # Pure 7-bit ASCII source.
 
-param([string]$Exclude = '',[switch]$AsMappingInput)
+param([string]$Exclude = '',[switch]$AsMappingInput,[switch]$RestoreWindowIfMinimized)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -50,6 +50,17 @@ namespace CcSwitchCandRefreshWinFix
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        public static bool RestoreWindow(long hwnd)
+        {
+            IntPtr h = new IntPtr(hwnd);
+            ShowWindow(h, 5); // SW_SHOW (unhides tray-hidden Tauri window)
+            return ShowWindow(h, 9); // SW_RESTORE (restores minimized window)
+        }
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
@@ -100,6 +111,26 @@ if ($tauriWins.Count -ne 1) {
     throw "Expected exactly one Tauri Window / CC Switch window (found $($tauriWins.Count))."
 }
 $winInfo = $tauriWins[0]
+if ($RestoreWindowIfMinimized -and $winInfo.Hwnd -ne 0 -and ((-not $winInfo.IsVisible) -or $winInfo.IsIconic)) {
+    [void][CcSwitchCandRefreshWinFix.Win32Enum]::RestoreWindow([long]$winInfo.Hwnd)
+    $restoreDeadline = [datetime]::UtcNow.AddMilliseconds(2500)
+    do {
+        Start-Sleep -Milliseconds 200
+        $topWins = [CcSwitchCandRefreshWinFix.Win32Enum]::GetTopWindowsForPid($targetPid).ToArray()
+        $tauriWins = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+        if ($tauriWins.Count -eq 1) {
+            $winInfo = $tauriWins[0]
+            if ($winInfo.IsVisible -and (-not $winInfo.IsIconic)) { break }
+        }
+    } while ([datetime]::UtcNow -lt $restoreDeadline)
+    Start-Sleep -Milliseconds 600
+    $topWins = [CcSwitchCandRefreshWinFix.Win32Enum]::GetTopWindowsForPid($targetPid).ToArray()
+    $tauriWins = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+    if ($tauriWins.Count -ne 1) {
+        throw "Expected exactly one Tauri Window / CC Switch window (found $($tauriWins.Count))."
+    }
+    $winInfo = $tauriWins[0]
+}
 if ($winInfo.Hwnd -eq 0 -or (-not $winInfo.IsVisible) -or $winInfo.IsIconic) {
     throw 'CC Switch Tauri Window must be visible and not minimized.'
 }

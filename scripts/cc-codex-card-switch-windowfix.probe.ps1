@@ -8,6 +8,7 @@ param(
     [string]$CardName = '',
     [switch]$Apply,
     [AllowNull()]$ExpectedBinding = $null,
+    [switch]$RestoreWindowIfMinimized,
     [switch]$LoadFunctionsOnly
 )
 
@@ -146,6 +147,17 @@ namespace CcSwitchProbeWinFix
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsIconic(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        public static bool RestoreWindow(long hwnd)
+        {
+            IntPtr h = new IntPtr(hwnd);
+            ShowWindow(h, 5); // SW_SHOW (unhides tray-hidden Tauri window)
+            return ShowWindow(h, 9); // SW_RESTORE (restores minimized window)
+        }
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
@@ -207,6 +219,21 @@ $pids  = [int[]]@($procs | ForEach-Object { [int]$_.Id })
 $topWins = @()
 if ($pids.Length -eq 1) {
     $topWins = [CcSwitchProbeWinFix.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
+    if ($RestoreWindowIfMinimized) {
+        $tauri = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+        if ($tauri.Count -eq 1 -and $tauri[0].Hwnd -ne 0 -and ((-not [bool]$tauri[0].IsVisible) -or [bool]$tauri[0].IsIconic)) {
+            [void][CcSwitchProbeWinFix.Win32Enum]::RestoreWindow([long]$tauri[0].Hwnd)
+            $restoreDeadline = [datetime]::UtcNow.AddMilliseconds(2500)
+            do {
+                Start-Sleep -Milliseconds 200
+                $topWins = [CcSwitchProbeWinFix.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
+                $tauri = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+                if ($tauri.Count -eq 1 -and [bool]$tauri[0].IsVisible -and (-not [bool]$tauri[0].IsIconic)) { break }
+            } while ([datetime]::UtcNow -lt $restoreDeadline)
+            Start-Sleep -Milliseconds 600
+            $topWins = [CcSwitchProbeWinFix.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
+        }
+    }
 }
 $selectedWin = Select-UniqueCcSwitchTauriWindow -CcSwitchPids $pids -TopWindows $topWins
 

@@ -1343,7 +1343,9 @@ namespace CcAutoChain
 
         public static bool RestoreWindow(long hwnd)
         {
-            return ShowWindow(new IntPtr(hwnd), 9); // SW_RESTORE
+            IntPtr h = new IntPtr(hwnd);
+            ShowWindow(h, 5); // SW_SHOW (unhides tray-hidden Tauri window)
+            return ShowWindow(h, 9); // SW_RESTORE (restores minimized window)
         }
     }
 }
@@ -1359,9 +1361,16 @@ function Get-LiveTauriWindowOptionalRestore {
 
     if ($AllowRestore -and $pids.Length -eq 1) {
         $tauri = @($wins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
-        if ($tauri.Count -eq 1 -and $tauri[0].Hwnd -ne 0 -and $tauri[0].IsVisible -and [bool]$tauri[0].IsIconic) {
+        if ($tauri.Count -eq 1 -and $tauri[0].Hwnd -ne 0 -and ((-not [bool]$tauri[0].IsVisible) -or [bool]$tauri[0].IsIconic)) {
             [void][CcAutoChain.Win32]::RestoreWindow([long]$tauri[0].Hwnd)
-            Start-Sleep -Milliseconds 800
+            $deadline = [datetime]::UtcNow.AddMilliseconds(2500)
+            do {
+                Start-Sleep -Milliseconds 200
+                $wins = [CcAutoChain.Win32]::GetTopWindowsForPid($pids[0]).ToArray()
+                $tauri = @($wins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+                if ($tauri.Count -eq 1 -and [bool]$tauri[0].IsVisible -and (-not [bool]$tauri[0].IsIconic)) { break }
+            } while ([datetime]::UtcNow -lt $deadline)
+            Start-Sleep -Milliseconds 600
             $wins = [CcAutoChain.Win32]::GetTopWindowsForPid($pids[0]).ToArray()
         }
     }
@@ -1622,7 +1631,14 @@ try {
     $candidateMapProvider = {
         param($activeInfo)
         # Call in-process via & using explicit $resolvedCandidateScriptPath (never shadowed by dot-sourcing)
-        $res = & $mapperScriptPath -RunCandidateRefresh -CandidateScriptPath $resolvedCandidateScriptPath -RequireTargetVisible -MinimumRemaining ($QuotaThresholdPercent + [int]($QuotaThresholdOperator -ceq 'LessThanOrEqual'))
+        $mapParams = @{
+            RunCandidateRefresh = $true
+            CandidateScriptPath = $resolvedCandidateScriptPath
+            RequireTargetVisible = $true
+            MinimumRemaining = ($QuotaThresholdPercent + [int]($QuotaThresholdOperator -ceq 'LessThanOrEqual'))
+        }
+        if ($RestoreWindowIfMinimized) { $mapParams['RestoreWindowIfMinimized'] = $true }
+        $res = & $mapperScriptPath @mapParams
         return $res
     }
 
@@ -1652,7 +1668,7 @@ try {
 
     $preSwitchVerifyProvider = {
         param($mapped)
-        $win = Get-LiveTauriWindowOptionalRestore
+        $win = Get-LiveTauriWindowOptionalRestore -AllowRestore:$RestoreWindowIfMinimized
         $sum = Read-LiveCardSummaryByName -Hwnd $win.Hwnd
         if ($win.Hwnd -ne $mapped.WindowHwnd -or $win.ProcessId -ne $mapped.WindowProcessId) { throw 'WINDOW_CHANGED' }
         if ($sum.ActiveTotal -ne 1 -or $null -eq $sum.ActiveCard) {
@@ -1675,14 +1691,20 @@ try {
 
     $switchInvokeProvider = {
         param($mapped)
-        $out = @(& $resolvedSwitchProbePath -CardName ([string]$mapped.CardName) -ExpectedBinding $mapped -Apply)
+        $probeParams = @{
+            CardName = [string]$mapped.CardName
+            ExpectedBinding = $mapped
+            Apply = $true
+        }
+        if ($RestoreWindowIfMinimized) { $probeParams['RestoreWindowIfMinimized'] = $true }
+        $out = @(& $resolvedSwitchProbePath @probeParams)
         $ok = ($out.Count -eq 2 -and $out[1] -ceq 'INVOKED: inspect CC Switch state; restart not performed.')
         return [pscustomobject]@{ InvokedOk=$ok; Detail='Probe completed.' }
     }
 
     $postSwitchVerifyProvider = {
         param($mapped)
-        $win = Get-LiveTauriWindowOptionalRestore
+        $win = Get-LiveTauriWindowOptionalRestore -AllowRestore:$RestoreWindowIfMinimized
         if ($win.Hwnd -ne $mapped.WindowHwnd -or $win.ProcessId -ne $mapped.WindowProcessId) { throw 'WINDOW_CHANGED' }
         for ($i = 0; $i -lt 12; $i++) {
             Start-Sleep -Milliseconds 500

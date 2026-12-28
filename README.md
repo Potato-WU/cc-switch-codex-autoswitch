@@ -151,7 +151,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-
 | `TriggerOnUsageLimitError` | `true` | `true` / `false` | 遇到 `usage_limit_exceeded` 时是否触发实时复核切号 |
 | `ContinuationMode` | `DesktopUiResume` | `DesktopUiResume` / `ExecResume` / `DetectOnly` | 重启后的任务续接方式 |
 | `IncludeAbortedTasks` | `false` | `true` / `false` | 是否同时接续可恢复的异常中断任务（主动取消始终排除） |
-| `RestoreWindowIfMinimized` | `true` | `true` / `false` | CC Switch 窗口普通最小化时是否自动恢复 |
+| `RestoreWindowIfMinimized` | `true` | `true` / `false` | CC Switch 窗口最小化或隐藏至系统托盘时是否自动恢复（`SW_SHOW` + `SW_RESTORE`） |
 | `TaskLookbackMinutes` | `60` | `5` – `1440` | 扫描近期未完成会话的时间窗口（分钟） |
 | `WatcherEnabled` | `true` | `true` / `false` | 实时监听配置开关 |
 | `WatcherCooldownSeconds` | `180` | `30` – `3600` | B / A 共享的切号后冷却时间（秒） |
@@ -191,7 +191,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-
 - **绝不按进程名盲杀**：重启桌面端前会预固定句柄并逐成员校验 `InstallLocation`/`OpenAI.CodexPrimaryRuntime`（辅运行时）、`System32\conhost.exe`（仅被动等待自动回收，不主动 `Kill`）、`SessionId` 与精确 CIM 创建时间戳（微秒/毫秒截断比对，无 `±2s` 模糊窗口）；VS Code、Skydive、Windows 沙箱服务、Chrome 原生宿主严格隔离保护。
 - **双层无锁续接与事件源绑定**：`TriggerEventKey` 绑定触发源线程与轮次（允许运行中同轮次自然演进到 `FAILED_USAGE_LIMIT`）；桌面接续优先验证 UIA 祖先链 UUID（冲突必拒），当当前 Desktop 未暴露 UUID 时回退为**本轮深链启动 + 工具栏标题匹配 + `session_index.jsonl` 同名/截断碰撞唯一性校验**。
 - **Fail-Closed 持久锁存**：任何窗口歧义、快照漂移、切卡失败/结果未知、重启异常均会落盘锁存并立即停止，绝不自动重试；仅限人工核实后解除。
-- **系统托盘隐藏边界**：CC Switch 若被**隐藏到系统托盘**（而非普通最小化），UIA 树不可见，脚本会安全中止并等待下次触发或人工恢复窗口。
+- **最小化与托盘隐藏自动恢复**：启用 `RestoreWindowIfMinimized`（默认开启）时，主控、候选刷新、卡片映射和切卡探针均会在唯一 `cc-switch` 进程与唯一 `Tauri Window` / `CC Switch` 句柄前提下自动执行 `SW_SHOW` + `SW_RESTORE` 并轮询等待 WebView2 就绪，无需手动展开窗口。
 - **旧版管理员计划任务迁移（常见问题）**：若本机此前曾以管理员权限注册过同名计划任务 `CC Switch 五小时额度检查`，在控制中心点击「启用 / 更新定时」时会触发防误改保护并提示：
   ```text
   UNMANAGED_TASK:Task owner, action or trigger differs. Refusing to modify.

@@ -18,6 +18,7 @@ param(
     [string]$CandidateScriptPath = '',
     [ValidateRange(1,100)][int]$MinimumRemaining = 10,
     [switch]$RequireTargetVisible,
+    [switch]$RestoreWindowIfMinimized,
     [switch]$LoadFunctionsOnly
 )
 
@@ -646,6 +647,17 @@ namespace CcSwitchMapReadOnly
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsIconic(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        public static bool RestoreWindow(long hwnd)
+        {
+            IntPtr h = new IntPtr(hwnd);
+            ShowWindow(h, 5); // SW_SHOW (unhides tray-hidden Tauri window)
+            return ShowWindow(h, 9); // SW_RESTORE (restores minimized window)
+        }
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
@@ -698,6 +710,21 @@ function Get-LiveCcSwitchTauriWindow {
     $topWins = @()
     if ($pids.Length -eq 1) {
         $topWins = [CcSwitchMapReadOnly.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
+        if ($RestoreWindowIfMinimized) {
+            $tauri = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+            if ($tauri.Count -eq 1 -and $tauri[0].Hwnd -ne 0 -and ((-not [bool]$tauri[0].IsVisible) -or [bool]$tauri[0].IsIconic)) {
+                [void][CcSwitchMapReadOnly.Win32Enum]::RestoreWindow([long]$tauri[0].Hwnd)
+                $deadline = [datetime]::UtcNow.AddMilliseconds(2500)
+                do {
+                    Start-Sleep -Milliseconds 200
+                    $topWins = [CcSwitchMapReadOnly.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
+                    $tauri = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+                    if ($tauri.Count -eq 1 -and [bool]$tauri[0].IsVisible -and (-not [bool]$tauri[0].IsIconic)) { break }
+                } while ([datetime]::UtcNow -lt $deadline)
+                Start-Sleep -Milliseconds 600
+                $topWins = [CcSwitchMapReadOnly.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
+            }
+        }
     }
     return Select-UniqueCcSwitchTauriWindow -CcSwitchPids $pids -TopWindows $topWins
 }
@@ -901,7 +928,12 @@ if ($RunCandidateRefresh) {
 
     # Reuse existing candidate detection script verbatim with active account excluded
     try {
-        $effectiveCandidates = @(& $CandidateScriptPath -Exclude $expectedPreRefreshActive.BoundAccountNorm -AsMappingInput)
+        $candParams = @{
+            Exclude = $expectedPreRefreshActive.BoundAccountNorm
+            AsMappingInput = $true
+        }
+        if ($RestoreWindowIfMinimized) { $candParams['RestoreWindowIfMinimized'] = $true }
+        $effectiveCandidates = @(& $CandidateScriptPath @candParams)
     } catch {
         $errRes = New-MapFailureResult -ReasonCode 'CANDIDATE_REFRESH_FAILED' -Detail $_.Exception.Message -ActiveCardName $expectedPreRefreshActive.CardName
         $errRes

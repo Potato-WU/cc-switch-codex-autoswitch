@@ -33,7 +33,7 @@
 - **统一入口门闸**：实时与定时共享跨进程互斥锁 `Global\CcSwitch_C_<SID>_Pipeline`、冷却文件 `.latch.json.guard` 及持久锁存文件 `cc-codex-auto-switch.latch.json`。
 
 ### Layer 2：候选刷新与双快照卡片映射
-- **窗口与页签守卫**：`Select-UniqueCcSwitchTauriWindow` 仅接受同一 `cc-switch` 进程下唯一可见、非最小化的 `Tauri Window / CC Switch`；`Assert-CodexCardPage` 验证 `Codex` 导航页签激活态（`bg-selected`/`text-title`）且无编辑弹窗打开。
+- **窗口与页签守卫**：`Select-UniqueCcSwitchTauriWindow` 仅接受同一 `cc-switch` 进程下唯一可见、非最小化的 `Tauri Window / CC Switch`；当传入 `-RestoreWindowIfMinimized` 时，主控与全部三个子脚本均会在唯一 PID 且唯一 `Tauri Window` 句柄前提下自动调用 `SW_SHOW`（托盘隐藏）+ `SW_RESTORE`（最小化）并等待 WebView2 UIA 就绪后再通过守卫。`Assert-CodexCardPage` 验证 `Codex` 导航页签激活态（`bg-selected`/`text-title`）且无编辑弹窗打开。
 - **保守候选刷新**：仅操作授权中心 `ChatGPT` 分组，必须观测到刷新状态 `busy -> ready` 且无失败标记；缓存值绝不当作新查询。剔除当前账号、异常/歧义项、以及低于联动下限（`TARGET_QUOTA_LOW`）的候选。
 - **排序规则**：先按 5 小时重置剩余分钟数升序（更早重置先用），未显示重置时间排后；重置时间相同则按剩余额度降序。
 - **双快照映射**：返回 Codex 页后执行 Snapshot 1 与 Snapshot 2 两次独立采样，按规范化完整账号（去除空白、小写比较）精确匹配唯一卡片，并保留全角 `（T1）` / 半角 `(T1)` 原始字面；无匹配、重复、脱敏省略号或快照间漂移均 fail-closed 中止。
