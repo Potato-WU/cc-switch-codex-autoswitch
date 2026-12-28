@@ -1141,6 +1141,36 @@ function Resolve-CcScopedInputStamp {
     return $BaselineTick
 }
 
+function Resolve-CcLiveInputStamp {
+    param(
+        [switch]$EnforceInputStamp,
+        [long]$BaselineTick,
+        [long]$PrevRawTick,
+        [long]$CurrentRawTick,
+        [long]$LastScopedTick,
+        [int]$ForegroundPid,
+        [int]$CursorPid,
+        [int]$LastForegroundPid,
+        [int]$LastCursorPid,
+        [int[]]$TargetPids
+    )
+    if (-not $EnforceInputStamp) {
+        return $BaselineTick
+    }
+    if ($CurrentRawTick -ne $PrevRawTick -and
+        ($ForegroundPid -ne $LastForegroundPid -or $CursorPid -ne $LastCursorPid)) {
+        return -1L
+    }
+    return (Resolve-CcScopedInputStamp `
+        -BaselineTick $BaselineTick `
+        -PrevRawTick $PrevRawTick `
+        -CurrentRawTick $CurrentRawTick `
+        -LastScopedTick $LastScopedTick `
+        -ForegroundPid $ForegroundPid `
+        -CursorPid $CursorPid `
+        -TargetPids $TargetPids)
+}
+
 function Get-CcExactTitle([string]$Title) {
     return (($Title -replace '`','') -replace '\s+',' ').Trim()
 }
@@ -1667,7 +1697,8 @@ function Invoke-LiveCodexDesktopUiResume {
         [int]$VerifyStartTimeoutSec = 30,
         [int]$MaxContinueAttempts = 5,
         [switch]$RestoreWindowIfMinimized,
-        [AllowNull()]$DesktopLaunch = $null
+        [AllowNull()]$DesktopLaunch = $null,
+        [switch]$EnforceInputStamp
     )
 
     Ensure-CodexDesktopUiWin32Helper
@@ -1753,23 +1784,23 @@ function Invoke-LiveCodexDesktopUiResume {
     }
 
     $readScopedInput = {
+        if (-not $EnforceInputStamp) { return [long]$stateBox.BaselineInputTick }
         $rawTick = [CcCodexDesktopUi.Win32]::ReadInputStamp()
         $fgPid   = [CcCodexDesktopUi.Win32]::GetForegroundPid()
         $curPid  = [CcCodexDesktopUi.Win32]::GetCursorWindowPid()
-        if ($rawTick -ne $stateBox.LastRawInputTick -and
-            ($fgPid -ne $stateBox.LastForeground -or $curPid -ne $stateBox.LastCursor)) {
-            $stateBox.ScopedInputTick = -1L
-        }
-        $stateBox.LastForeground=$fgPid
-        $stateBox.LastCursor=$curPid
-        $nextScoped = Resolve-CcScopedInputStamp `
+        $nextScoped = Resolve-CcLiveInputStamp `
+            -EnforceInputStamp:$EnforceInputStamp `
             -BaselineTick $stateBox.BaselineInputTick `
             -PrevRawTick $stateBox.LastRawInputTick `
             -CurrentRawTick $rawTick `
             -LastScopedTick $stateBox.ScopedInputTick `
             -ForegroundPid $fgPid `
             -CursorPid $curPid `
+            -LastForegroundPid $stateBox.LastForeground `
+            -LastCursorPid $stateBox.LastCursor `
             -TargetPids @([int]$stateBox.RootPid)
+        $stateBox.LastForeground   = $fgPid
+        $stateBox.LastCursor       = $curPid
         $stateBox.LastRawInputTick = $rawTick
         $stateBox.ScopedInputTick  = $nextScoped
         return $nextScoped

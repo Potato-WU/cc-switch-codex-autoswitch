@@ -70,7 +70,7 @@ cc-switch-codex-autoswitch/
 └── tests/
     ├── cc-codex-scheme-c.offline.tests.ps1              # 98 项断言（含事件源键契约、FSW、并发轮转与失败升级）
     ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 328 项断言（含精确时间戳、辅运行时/conhost、同轮次演进、事件绑定与阈值联动）
-    ├── cc-codex-task-continuation.offline.tests.ps1     # 461 项断言（含最多一次提交、输入归属保护、侧栏滚动与隐藏镜像、64 MiB 尾扫）
+    ├── cc-codex-task-continuation.offline.tests.ps1     # 467 项断言（含最多一次提交、输入戳防误拦、侧栏滚动与隐藏镜像、64 MiB 尾扫）
     ├── cc-codex-candidate-card-map.readonly.offline.tests.ps1 # 152 项断言（含窗口身份复核、0-100 阈值筛选与空池单次重试）
     └── cc-codex-card-switch-windowfix.probe.offline.tests.ps1 # 73 项断言（含 HWND/PID 恢复校验与 Codex 卡页守卫）
 ```
@@ -105,7 +105,7 @@ cd cc-switch-codex-autoswitch
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
 ```
 
-预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**1,112 项断言**）。
+预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**1,118 项断言**）。
 
 ### 3. 初始化配置并创建桌面快捷方式
 
@@ -189,7 +189,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-
 
 - **零凭据接触**：全仓库脚本从不读取 `auth.json`、令牌或密钥；日志自动将邮箱格式脱敏为 `[REDACTED_ACCOUNT]`。
 - **绝不按进程名盲杀**：重启桌面端前会预固定句柄并逐成员校验 `InstallLocation`/`OpenAI.CodexPrimaryRuntime`（辅运行时）、`System32\conhost.exe`（仅被动等待自动回收，不主动 `Kill`）、`SessionId` 与精确 CIM 创建时间戳（微秒/毫秒截断比对，无 `±2s` 模糊窗口）；VS Code、Skydive、Windows 沙箱服务、Chrome 原生宿主严格隔离保护。
-- **双层无锁续接、最多一次提交与输入归属保护**：`TriggerEventKey` 绑定触发源线程与轮次（允许运行中同轮次自然演进到 `FAILED_USAGE_LIMIT`）；桌面接续优先验证 UIA 祖先链 UUID（冲突必拒），当当前 Desktop 未暴露 UUID 时回退为**本轮深链启动 + 工具栏标题匹配 + `session_index.jsonl` 同名/截断碰撞唯一性校验**。离屏唯一目标仅执行一次 `ScrollIntoView`，可见选中行旁允许经实时索引唯一校验的不可见未选中隐藏 DOM 镜像（主动滚动仍要求双节点 UUID）；仅对明确“尚未写入”的瞬态 UI 未就绪重试（最多 5 轮），一旦可能已提交则只观察回执；拒绝覆盖任何已有草稿（含与提示词相同的文本），并结合 `Resolve-CcScopedInputStamp`（启动时初始化实时前台/光标 PID）拦截目标窗口输入干扰。
+- **双层无锁续接、最多一次提交与输入归属保护**：`TriggerEventKey` 绑定触发源线程与轮次（允许运行中同轮次自然演进到 `FAILED_USAGE_LIMIT`）；桌面接续优先验证 UIA 祖先链 UUID（冲突必拒），当当前 Desktop 未暴露 UUID 时回退为**本轮深链启动 + 工具栏标题匹配 + `session_index.jsonl` 同名/截断碰撞唯一性校验**。离屏唯一目标仅执行一次 `ScrollIntoView`，可见选中行旁允许经实时索引唯一校验的不可见未选中隐藏 DOM 镜像（主动滚动仍要求双节点 UUID）；仅对明确“尚未写入”的瞬态 UI 未就绪重试（最多 5 轮），一旦可能已提交则只观察回执；拒绝覆盖任何已有草稿（含与提示词相同的文本）；实时路径默认通过直接 UIA/深链/侧栏/草稿/rollout 校验防护误发，避免重启聚焦或鼠标微动引发全局 `GetLastInputInfo()` 误拦截（仍保留可选 `-EnforceInputStamp` 严格输入戳模式）。
 - **Fail-Closed 持久锁存**：任何窗口歧义、快照漂移、切卡失败/结果未知、重启异常均会落盘锁存并立即停止，绝不自动重试；仅限人工核实后解除。
 - **最小化/托盘隐藏自动恢复与阈值联动筛选**：启用 `RestoreWindowIfMinimized`（默认开启）时，主控、候选刷新、卡片映射和切卡探针均会在唯一 `cc-switch` 进程与唯一 `Tauri Window` / `CC Switch` 句柄前提下自动执行 `SW_SHOW` + `SW_RESTORE`，持续核对原 HWND/PID 并轮询等待 WebView2 就绪；切卡前复核使用无导航就绪检查，切换后重启前增加外部子进程短等待；候选刷新返回 `0–100` 有效读数并按总控阈值动态筛选，已有低值读数不再误触发空池重刷。
 - **旧版管理员计划任务迁移（常见问题）**：若本机此前曾以管理员权限注册过同名计划任务 `CC Switch 五小时额度检查`，在控制中心点击「启用 / 更新定时」时会触发防误改保护并提示：

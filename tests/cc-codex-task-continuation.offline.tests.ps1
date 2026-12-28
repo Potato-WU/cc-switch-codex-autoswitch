@@ -916,6 +916,12 @@ try {
     }
     Assert-Equal (Resolve-CcScopedInputStamp 100 150 200 -1 5001 5002 @(500)) -1L 'Uncertain input remains blocked'
     Assert-Equal (Resolve-CcScopedInputStamp 100 150 100 100 5001 5002 @(500)) -1L 'Clock wrap cannot restore authorization'
+    Assert-Equal (Resolve-CcLiveInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 500 -CursorPid 888 -LastForegroundPid 500 -LastCursorPid 888 -TargetPids @(500)) 100L 'Default live input stamp ignores tick advance while Codex foreground'
+    Assert-Equal (Resolve-CcLiveInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 500 -CursorPid 500 -LastForegroundPid 999 -LastCursorPid 888 -TargetPids @(500)) 100L 'Default live input stamp ignores launch/focus PID change'
+    Assert-Equal (Resolve-CcLiveInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 0 -CursorPid 0 -LastForegroundPid 0 -LastCursorPid 0 -TargetPids @(500)) 100L 'Default live input stamp ignores unknown owner'
+    Assert-Equal (Resolve-CcLiveInputStamp -EnforceInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 500 -CursorPid 888 -LastForegroundPid 999 -LastCursorPid 888 -TargetPids @(500)) -1L 'Strict EnforceInputStamp blocks on ownership shift'
+    Assert-Equal (Resolve-CcLiveInputStamp -EnforceInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 500 -CursorPid 888 -LastForegroundPid 500 -LastCursorPid 888 -TargetPids @(500)) 150L 'Strict EnforceInputStamp blocks on foreground Codex input'
+    Assert-Equal (Resolve-CcLiveInputStamp -EnforceInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 999 -CursorPid 888 -LastForegroundPid 999 -LastCursorPid 888 -TargetPids @(500)) 100L 'Strict EnforceInputStamp keeps baseline on stable other-app input'
     Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 18 $now.AddSeconds(15) -MaxAgeSec 120)) 'Changed tick blocked'
     Assert-True (Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 17 $now.AddSeconds(80) -MaxAgeSec 120) 'Verified launch within extended readiness budget'
     Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 17 $now.AddSeconds(126) -MaxAgeSec 120)) 'Age limit retained'
