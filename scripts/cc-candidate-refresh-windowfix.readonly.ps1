@@ -1,15 +1,26 @@
 # Minimal window-fix independent copy of cc-candidate-refresh.ps1 (Windows PowerShell 5.1).
-# Preserves the exact ChatGPT-group live refresh, conservative completion check, screening,
-# and sorting rules of cc-candidate-refresh.ps1, fixing ONLY window targeting to locate the
-# unique visible, non-minimized Tauri Window / CC Switch under the single cc-switch PID
+# Wait for the ChatGPT refresh controls to settle before using busy-to-ready evidence.
+# Use a unique visible Tauri window owned by the expected CC Switch process
 # (never relying on Process.MainWindowHandle or fixed HWND).
 # Read-only quota refresh only: never switches accounts, edits cards, saves credentials, or restarts.
 # Pure 7-bit ASCII source.
 
-param([string]$Exclude = '',[switch]$AsMappingInput,[switch]$RestoreWindowIfMinimized)
+param([string]$Exclude = '',[switch]$AsMappingInput,[switch]$RestoreWindowIfMinimized,
+      [long]$ExpectedHwnd=0,[int]$ExpectedProcessId=0,[switch]$LoadFunctionsOnly)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+function Test-CcRefreshRowsStable([string[]]$Previous,[string[]]$Current) {
+    if (!$Previous -or !$Current -or $Previous.Count -ne $Current.Count) { return $false }
+    $enabled = $false
+    for ($ix=0;$ix -lt $Current.Count;$ix++) {
+        if (![string]::Equals($Previous[$ix],$Current[$ix],[StringComparison]::Ordinal)) { return $false }
+        if ($Current[$ix].StartsWith('1|',[StringComparison]::Ordinal)) { $enabled = $true }
+    }
+    return $enabled
+}
+
+if ($LoadFunctionsOnly) { return }
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -111,22 +122,24 @@ if ($tauriWins.Count -ne 1) {
     throw "Expected exactly one Tauri Window / CC Switch window (found $($tauriWins.Count))."
 }
 $winInfo = $tauriWins[0]
-if ($RestoreWindowIfMinimized -and $winInfo.Hwnd -ne 0 -and ((-not $winInfo.IsVisible) -or $winInfo.IsIconic)) {
-    [void][CcSwitchCandRefreshWinFix.Win32Enum]::RestoreWindow([long]$winInfo.Hwnd)
+$originalHwnd = [long]$winInfo.Hwnd
+if (($ExpectedProcessId -gt 0 -and $ExpectedProcessId -ne $targetPid) -or
+    ($ExpectedHwnd -ne 0 -and $ExpectedHwnd -ne $originalHwnd)) { throw 'WINDOW_CHANGED' }
+if ($RestoreWindowIfMinimized -and $originalHwnd -ne 0 -and ((-not $winInfo.IsVisible) -or $winInfo.IsIconic)) {
+    [void][CcSwitchCandRefreshWinFix.Win32Enum]::RestoreWindow($originalHwnd)
     $restoreDeadline = [datetime]::UtcNow.AddMilliseconds(2500)
     do {
         Start-Sleep -Milliseconds 200
         $topWins = [CcSwitchCandRefreshWinFix.Win32Enum]::GetTopWindowsForPid($targetPid).ToArray()
         $tauriWins = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
-        if ($tauriWins.Count -eq 1) {
-            $winInfo = $tauriWins[0]
-            if ($winInfo.IsVisible -and (-not $winInfo.IsIconic)) { break }
-        }
+        if ($tauriWins.Count -ne 1 -or $tauriWins[0].Hwnd -ne $originalHwnd) { throw 'WINDOW_CHANGED' }
+        $winInfo = $tauriWins[0]
+        if ($winInfo.IsVisible -and !$winInfo.IsIconic) { break }
     } while ([datetime]::UtcNow -lt $restoreDeadline)
     Start-Sleep -Milliseconds 600
     $topWins = [CcSwitchCandRefreshWinFix.Win32Enum]::GetTopWindowsForPid($targetPid).ToArray()
     $tauriWins = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
-    if ($tauriWins.Count -ne 1) {
+    if ($tauriWins.Count -ne 1 -or $tauriWins[0].Hwnd -ne $originalHwnd) {
         throw "Expected exactly one Tauri Window / CC Switch window (found $($tauriWins.Count))."
     }
     $winInfo = $tauriWins[0]
@@ -134,7 +147,8 @@ if ($RestoreWindowIfMinimized -and $winInfo.Hwnd -ne 0 -and ((-not $winInfo.IsVi
 if ($winInfo.Hwnd -eq 0 -or (-not $winInfo.IsVisible) -or $winInfo.IsIconic) {
     throw 'CC Switch Tauri Window must be visible and not minimized.'
 }
-
+if (($ExpectedProcessId -gt 0 -and $ExpectedProcessId -ne $targetPid) -or
+    ($ExpectedHwnd -ne 0 -and $ExpectedHwnd -ne $winInfo.Hwnd)) { throw 'WINDOW_CHANGED' }
 $scope     = [System.Windows.Automation.TreeScope]::Descendants
 $condition = [System.Windows.Automation.Condition]::TrueCondition
 $invoke    = [System.Windows.Automation.InvokePattern]::Pattern
@@ -162,34 +176,51 @@ $resetParsePat  = '^(?:(\d+)h)?(?:(\d+)m)?' + [regex]::Escape($resetAfterWord) +
 $excludeNorm = if ([string]::IsNullOrWhiteSpace($Exclude)) { '' } else { $Exclude.Trim().ToLowerInvariant() }
 
 $window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$winInfo.Hwnd)
+if (!$window -or $window.Current.ProcessId -ne $targetPid) { throw 'WINDOW_CHANGED' }
 $nav = @($window.FindAll($scope, $condition) | Where-Object { $_.Current.Name -ceq $authCenterName -and $_.Current.ControlType -eq $btnType })
 if ($nav.Count -ne 1 -or $nav[0].Current.IsOffscreen -or !$nav[0].Current.IsEnabled) {
     throw "Cannot uniquely identify Authorization Center (count=$($nav.Count))."
 }
 $nav[0].GetCurrentPattern($invoke).Invoke()
 
-$sections = @()
-$navDeadline = (Get-Date).AddSeconds(8)
-while ((Get-Date) -lt $navDeadline) {
+# The authorization section can appear before its rows. Wait for two matching,
+# snapshots. A permanently disabled row must not prevent other rows refreshing.
+$navDeadline = [datetime]::UtcNow.AddSeconds(8)
+$refreshArr = @()
+$prevNames = @()
+$settled = $false
+do {
     Start-Sleep -Milliseconds 250
-    $sections = @($window.FindAll($scope, $condition) | Where-Object { $_.Current.Name -ceq 'ChatGPT' -and $_.Current.ControlType -eq $grpType })
-    if ($sections.Count -eq 1) { break }
-}
-if ($sections.Count -ne 1) {
-    throw "Cannot uniquely identify ChatGPT section (count=$($sections.Count))."
-}
-$section = $sections[0]
-$first = @($section.FindAll($scope, $condition))
-
-$refresh = New-Object 'System.Collections.Generic.List[object]'
-$inChat = $false
-foreach ($e in $first) {
-    if ($e.Current.Name -ceq 'ChatGPT') { $inChat = $true; continue }
-    if ($inChat -and $e.Current.ControlType -eq $btnType -and ([string]$e.Current.Name) -match $refreshPattern) {
-        $refresh.Add($e)
+    try {
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$winInfo.Hwnd)
+        if ($null -eq $window -or $window.Current.ProcessId -ne $targetPid) { throw 'WINDOW_CHANGED' }
+        $sections = @($window.FindAll($scope, $condition) | Where-Object { $_.Current.Name -ceq 'ChatGPT' -and $_.Current.ControlType -eq $grpType })
+        if ($sections.Count -gt 1) { throw 'AMBIGUOUS_CHATGPT_GROUP' }
+        if (!$sections.Count) { $prevNames=@(); continue }
+        $section = $sections[0]
+        $refresh = [Collections.Generic.List[object]]::new()
+        $inChat = $false
+        foreach ($e in $section.FindAll($scope,$condition)) {
+            if ($e.Current.Name -ceq 'ChatGPT') { $inChat = $true; continue }
+            if ($inChat -and $e.Current.ControlType -eq $btnType -and ([string]$e.Current.Name) -match $refreshPattern) {
+                $refresh.Add($e)
+            }
+        }
+        $refreshArr=$refresh.ToArray()
+        $curNames = @($refreshArr | ForEach-Object { ([int][bool]$_.Current.IsEnabled).ToString() + '|' + [string]$_.Current.Name })
+        if (Test-CcRefreshRowsStable -Previous $prevNames -Current $curNames) {
+            $settled=$true
+            break
+        }
+        $prevNames=$curNames
+    } catch {
+        if ($_.Exception.GetBaseException() -isnot [System.Windows.Automation.ElementNotAvailableException] -and
+            $_.Exception.GetBaseException() -isnot [Runtime.InteropServices.COMException]) { throw }
+        $prevNames=@()
+        $refreshArr=@()
     }
-}
-$refreshArr = $refresh.ToArray()
+} while ([datetime]::UtcNow -lt $navDeadline)
+if (!$settled) { $refreshArr=@() }
 
 $fresh = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
 foreach ($e in $refreshArr) {
@@ -216,6 +247,7 @@ foreach ($e in $refreshArr) {
     }
 }
 
+if (!$fresh.Count) { return }
 $nodes = @($section.FindAll($scope, $condition))
 $inChat = $false
 $chunk = New-Object 'System.Collections.Generic.List[object]'
@@ -256,7 +288,8 @@ foreach ($element in $nodes) {
                 $mPart = if ($null -ne $Matches[2]) { $Matches[2] } else { '' }
                 $minutes = [int]("0$hPart") * 60 + [int]("0$mPart")
             }
-            if ($percent -ge 10 -and $percent -le 100) {
+            # Deliver all valid fresh readings, including zero. The mapper owns the policy.
+            if ($percent -ge 0 -and $percent -le 100) {
                 $results.Add([pscustomobject]@{
                     Account   = $account
                     Remaining = $percent

@@ -98,6 +98,8 @@ function Test-CcTaskEvent {
     if ($null -eq $Task -or !$Task.PSObject.Properties['LastEventTimestampUtc'] -or
         $Task.LastEventTimestampUtc -isnot [datetime] -or !$Task.UnfinishedTurnId) { return $false }
     $eventTime = $Task.LastEventTimestampUtc.ToUniversalTime()
+    if ($Task.PSObject.Properties['LimitAccountHash'] -and $Task.LimitAccountHash -and
+        $Task.LimitAccountHash -cne $Account) { return $false }
     if ($Key -cmatch '^QT\.([0-9]{15,19})\.([A-F0-9]{64})\z') {
         $stamp = [datetime]::new([long]$Matches[1],[DateTimeKind]::Utc)
         $digest = $Matches[2]
@@ -113,16 +115,24 @@ function Test-CcTaskEvent {
     }
     if ($Key -cnotmatch '^[A-F0-9]{64}\z' -or $Task.State -cne 'FAILED_USAGE_LIMIT' -or
         $eventTime -le $LastSwitch -or $eventTime -gt $NowUtc -or ($NowUtc - $eventTime).TotalSeconds -gt 120) { return $false }
-    if ($Task.PSObject.Properties['LimitAccountHash'] -and $Task.LimitAccountHash -and
-        $Task.LimitAccountHash -cne $Account) { return $false }
     return $Key -ceq (Get-CcLimitEventKey $Task.ThreadId $Task.UnfinishedTurnId $eventTime)
 }
 
-function Read-CcTaskSnapshot([scriptblock]$Provider) {
+function Read-CcTaskSnapshot([scriptblock]$Provider,[string]$EventKey='') {
     if ($null -eq $Provider) { throw 'TASK_SCAN_FAILED' }
     $snapshot = & $Provider
     if ($null -eq $snapshot) { throw 'TASK_SCAN_FAILED' }
     if ($snapshot.PSObject.Properties['Status'] -and $snapshot.Status -cne 'OK') { throw 'TASK_SCAN_FAILED' }
+    if ($snapshot.PSObject.Properties['UnprovenLimits'] -and $EventKey -cmatch '^QT\.([0-9]{15,19})\.([A-F0-9]{64})\z') {
+        $at = [datetime]::new([long]$Matches[1],[DateTimeKind]::Utc)
+        $digest = $Matches[2]
+        foreach ($unknown in $snapshot.UnprovenLimits) {
+            if ($digest -ceq (Get-CcLimitEventKey $unknown.ThreadId 'QT:' $at) -or
+                $digest -ceq (Get-CcLimitEventKey $unknown.ThreadId ('QT:' + $unknown.Turn) $at)) {
+                throw 'TRIGGER_TARGET_UNPROVEN'
+            }
+        }
+    }
     if ($snapshot.PSObject.Properties['UnfinishedTasks']) {
         if ($null -eq $snapshot.UnfinishedTasks) { throw 'TASK_SCAN_FAILED' }
         return $snapshot.UnfinishedTasks
@@ -141,7 +151,7 @@ function Copy-CcTaskPin($Task) {
 }
 
 function Confirm-CcTaskPins {
-    param([object[]]$Pins,[object[]]$Current,[bool]$SkipContinuation=$false)
+    param([object[]]$Pins,[object[]]$Current,[bool]$SkipContinuation=$false,[string]$ExpectedAccount='')
     if ($SkipContinuation) { return }
     if ($Pins.Count -eq 0 -and $Current.Count -ne 0) { throw 'TASK_TARGET_CHANGED' }
     foreach ($pin in $Pins) {
@@ -153,8 +163,15 @@ function Confirm-CcTaskPins {
             ($pin.PSObject.Properties['FileLength'] -and $candidate.FileLength -lt $pin.FileLength)) {
             throw 'TASK_TARGET_CHANGED'
         }
+        if ($ExpectedAccount -and $candidate.PSObject.Properties['LimitAccountHash'] -and $candidate.LimitAccountHash -and
+            $candidate.LimitAccountHash -cne $ExpectedAccount) { throw 'TASK_TARGET_CHANGED' }
         if ($candidate.State -ceq $pin.State) {
-            if ($pin.PSObject.Properties['LastEventTimestampUtc'] -and $candidate.LastEventTimestampUtc -ne $pin.LastEventTimestampUtc) {
+            if ($pin.State -ceq 'IN_PROGRESS' -and $pin.PSObject.Properties['LastStartedTsUtc'] -and
+                $pin.LastStartedTsUtc -is [datetime] -and $pin.LastStartedTsUtc -ne $candidate.LastStartedTsUtc) {
+                throw 'TASK_TARGET_CHANGED'
+            }
+            if ($pin.PSObject.Properties['LastEventTimestampUtc'] -and $candidate.LastEventTimestampUtc -ne $pin.LastEventTimestampUtc -and
+                !(Test-CcTurnProgress $pin $candidate)) {
                 throw 'TASK_TARGET_CHANGED'
             }
         } elseif ($pin.State -ceq 'IN_PROGRESS' -and $candidate.State -ceq 'FAILED_USAGE_LIMIT') {
@@ -175,7 +192,9 @@ function Confirm-CcTaskPins {
             (!$candidate.PSObject.Properties['LimitAccountHash'] -or $candidate.LimitAccountHash -cne $pin.LimitAccountHash)) {
             throw 'TASK_TARGET_CHANGED'
         }
-        Copy-CcTaskPin $candidate
+        $copy = Copy-CcTaskPin $candidate
+        if ($ExpectedAccount) { $copy | Add-Member -NotePropertyName ExpectedActiveHash -NotePropertyValue $ExpectedAccount -Force }
+        $copy
     }
 }
 
@@ -205,15 +224,48 @@ function Test-CcAllowedAuxRuntimePath {
         [AllowNull()][string]$ExpectedInstallLocation
     )
     if ([string]::IsNullOrWhiteSpace($ProcessPath) -or [string]::IsNullOrWhiteSpace($ExpectedInstallLocation)) { return $false }
-    if ($ProcessPath.Contains('..') -or $ExpectedInstallLocation.Contains('..')) { return $false }
-    if (($ProcessPath -split '[\\/]') -contains '..') { return $false }
-    $appsRoot = Split-Path -Parent ($ExpectedInstallLocation.TrimEnd('\'))
-    if ([string]::IsNullOrWhiteSpace($appsRoot)) { return $false }
-    $rootPrefix = $appsRoot.TrimEnd('\') + '\'
-    if (-not $ProcessPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { return $false }
-    $relTail = $ProcessPath.Substring($rootPrefix.Length)
-    return ($relTail -match '(?i)^OpenAI\.CodexPrimaryRuntime[._][A-Za-z0-9._-]+\\')
+    # Trust the app install location resolved from Get-AppxPackage, never a process-provided base.
+    # PrimaryRuntime may be staged outside the current user's registered dependency list.
+    $desktop = $ExpectedInstallLocation.TrimEnd('\')
+    if ($desktop -notmatch '^[a-z]:\\(?:Program Files\\)?WindowsApps\\OpenAI\.Codex_[0-9]+(?:\.[0-9]+){3}_(x64|arm64)__2p2nqsd0c76g0\z') { return $false }
+    $arch = $Matches[1]
+    $prefix = [System.IO.Path]::GetDirectoryName($desktop) + '\'
+    if (!$ProcessPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $relative = $ProcessPath.Substring($prefix.Length)
+    $pattern = '^OpenAI\.CodexPrimaryRuntime\.v([0-9]{1,5})-([0-9]{1,5})-([0-9]{1,5})-([0-9]{1,5})_' +
+               '\1\.\2\.\3\.\4_' + $arch + '__3k8sg7r9htsxt\\dependencies\\node\\bin\\node\.exe\z'
+    if ($relative -notmatch $pattern) { return $false }
+    foreach ($key in 1..4) {
+        if ([int]$Matches[$key] -gt 65535 -or $Matches[$key] -cne ([int]$Matches[$key]).ToString()) { return $false }
+    }
+    return $true
 }
+
+# Run the same path allowlist before invoking the card probe and on the final fresh tree.
+function Assert-CcDesktopTreePaths {
+    param(
+        [Parameter(Mandatory = $true)]$Tree,
+        [Parameter(Mandatory = $true)][string]$ExpectedInstallLocation
+    )
+    if (!$Tree.DesktopRunning) { return }
+    $appPrefix = $ExpectedInstallLocation.TrimEnd('\') + '\app\'
+    foreach ($tp in $Tree.TreePids) {
+        if (!$Tree.TreePaths.ContainsKey($tp) -or !$Tree.TreeCreatedUtcMap.ContainsKey($tp)) {
+            throw 'MISSING_PROCESS_IDENTITY:Cannot verify a desktop tree member before restart.'
+        }
+        $path = [string]$Tree.TreePaths[$tp]
+        if ([string]::IsNullOrWhiteSpace($path) -or $path.Contains('..')) { throw 'DESKTOP_MEMBER_IDENTITY_CHANGED:Invalid member path.' }
+        if ($tp -eq $Tree.RootPid) {
+            if (![string]::Equals($path, $Tree.ExpectedExe, [StringComparison]::OrdinalIgnoreCase)) { throw 'DESKTOP_IDENTITY_CHANGED:Unexpected root path.' }
+            continue
+        }
+        if ($path.StartsWith($appPrefix,[StringComparison]::OrdinalIgnoreCase) -or (Test-CcSystemConsoleHostPath $path)) { continue }
+        if (!(Test-CcAllowedAuxRuntimePath $path $ExpectedInstallLocation)) {
+            throw 'DESKTOP_MEMBER_IDENTITY_CHANGED:Untrusted child executable. Restart refused.'
+        }
+    }
+}
+
 
 function Test-CcPinnedDesktopProcessIdentity {
     param(
@@ -233,12 +285,100 @@ function Test-CcPinnedDesktopProcessIdentity {
     if ($ProcessSessionId -ne $ExpectedSessionId) { return $false }
     if ([string]::IsNullOrWhiteSpace($ProcessPath) -or [string]::IsNullOrWhiteSpace($ExpectedInstallLocation) -or
         [string]::IsNullOrWhiteSpace($ExpectedProcessPath)) { return $false }
+    if ($ProcessPath.Contains('..') -or $ExpectedInstallLocation.Contains('..')) { return $false }
     $instPrefix = $ExpectedInstallLocation.TrimEnd('\') + '\app\'
     $inAppDir = $ProcessPath.StartsWith($instPrefix, [StringComparison]::OrdinalIgnoreCase)
     $inAuxDir = $AllowAuxRuntimeChild -and (Test-CcAllowedAuxRuntimePath -ProcessPath $ProcessPath -ExpectedInstallLocation $ExpectedInstallLocation)
     if ((-not $inAppDir -and -not $inAuxDir) -or
         ![string]::Equals($ProcessPath,$ExpectedProcessPath,[StringComparison]::OrdinalIgnoreCase)) { return $false }
     return (Test-CcExactCimTimestampMatch -ProcessStartTimeUtc $ProcessStartTimeUtc -ExpectedCreatedUtc $ExpectedCreatedUtc)
+}
+
+function Get-CcQuotaFailureCode([string]$Message) {
+    switch -Regex ($Message) {
+        '^WINDOW_ERROR:Expected exactly one cc-switch process \(found 0\)' { return 'CC_SWITCH_NOT_RUNNING' }
+        '^WINDOW_ERROR:.*not visible' { return 'CC_SWITCH_HIDDEN' }
+        '^WINDOW_ERROR:.*minimized' { return 'CC_SWITCH_MINIMIZED' }
+        '^WINDOW_ERROR:' { return 'CC_SWITCH_WINDOW_UNPROVEN' }
+        '^(PAGE_ERROR:|Timed out waiting for Codex card|An edit dialog|Cannot uniquely locate Codex)' { return 'CODEX_PAGE_UNPROVEN' }
+        '^(QUOTA_IDENTITY_CHANGED|Active Codex card does not expose)' { return 'ACTIVE_ACCOUNT_UNPROVEN' }
+        '^(QUOTA_PARSE_ERROR:|Cannot uniquely identify active card five-hour)' { return 'ACTIVE_QUOTA_LABEL_UNPROVEN' }
+        '^(Could not observe active quota|Active card five-hour quota button remained disabled)' { return 'ACTIVE_REFRESH_UNVERIFIED' }
+        default { return 'ACTIVE_QUOTA_CHECK_FAILED' }
+    }
+}
+
+# Bounded observation phase. Only the navigation control may be invoked, at most once.
+# Window selection, quota refresh, switch and restart are never retried here.
+function Wait-CcCardPageReady {
+    param([scriptblock]$Observe,[scriptblock]$Navigate,[int]$Attempts=36,[int]$DelayMs=250)
+    $previous = ''
+    $activeIdentity = ''
+    $sent = $false
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    for ($k=0; $k -lt $Attempts -and $elapsed.ElapsedMilliseconds -lt 12000; $k++) {
+        if ($k -and $DelayMs -gt 0) { Start-Sleep -Milliseconds $DelayMs }
+        $view = & $Observe
+        if ($null -eq $view -or $view.Kind -ceq 'PENDING') { $previous=''; continue }
+        if ($view.Kind -ceq 'EDIT') { throw 'An edit dialog/form is open; close it before running.' }
+        if ($view.Kind -ceq 'DRIFT') { throw 'QUOTA_IDENTITY_CHANGED' }
+        if ($view.Kind -cnotin @('NAVIGATE','READY') -or !$view.Key) { throw 'PAGE_ERROR:Ambiguous card page.' }
+        $signature = $view.Kind + '|' + $view.Key
+        if ($view.Kind -ceq 'READY') {
+            if ($activeIdentity -and $activeIdentity -cne $view.Key) { throw 'QUOTA_IDENTITY_CHANGED' }
+            $activeIdentity = $view.Key
+            if ($previous -ceq $signature) { return $view.Summary }
+        } elseif ($activeIdentity) {
+            throw 'PAGE_ERROR:Navigation changed after card list was observed.'
+        } elseif (!$sent -and $previous -ceq $signature) {
+            $sent = $true
+            [void](& $Navigate $view)
+            $previous=''
+            continue
+        }
+        $previous=$signature
+    }
+    throw 'Timed out waiting for Codex card list page.'
+}
+
+# One recovery attempt, restricted to a confirmed empty pre-switch refresh.
+function Invoke-CcCandidateLookup {
+    param($Active,[scriptblock]$Map,[scriptblock]$Recheck,[int]$DelayMs=1800)
+    $first = & $Map $Active
+    if ($null -eq $first -or $first.Status -cne 'FAILED' -or
+        $first.ReasonCode -cne 'NO_ELIGIBLE_CANDIDATE' -or
+        !$first.PSObject.Properties['EmptyRefresh'] -or $first.EmptyRefresh -isnot [bool] -or !$first.EmptyRefresh -or
+        $first.SwitchInvoked -or $first.RestartInvoked) { return $first }
+    if ($DelayMs -gt 0) { Start-Sleep -Milliseconds $DelayMs }
+    $now = & $Recheck
+    if ($null -eq $now -or !$now.FreshRefreshVerified -or
+        $now.WindowHwnd -ne $Active.WindowHwnd -or $now.WindowProcessId -ne $Active.WindowProcessId -or
+        $now.ActiveAccountSha256Prefix -cne $Active.ActiveAccountSha256Prefix -or
+        $now.ActiveCardName -cne $Active.ActiveCardName) { throw 'CANDIDATE_RETRY_IDENTITY_CHANGED' }
+    # Preserve the original evidence and its time budget. A changed quota needs a new run.
+    if ($now.FiveHourRemaining -ne $Active.FiveHourRemaining) { throw 'CANDIDATE_RETRY_QUOTA_CHANGED' }
+    return & $Map $now
+}
+
+function Wait-CcTrustedDesktopTree {
+    param([scriptblock]$ReadTree,[string]$Install,[int]$Attempts=5,[int]$DelayMs=750,[AllowNull()]$ExpectedOriginal=$null)
+    $first=$ExpectedOriginal
+    for ($i=0;$i -lt $Attempts;$i++) {
+        if ($i -and $DelayMs -gt 0) { Start-Sleep -Milliseconds $DelayMs }
+        $tree = & $ReadTree
+        if ($null -ne $first) { Assert-CcOriginalDesktop $first $tree }
+        try {
+            Assert-CcDesktopTreePaths -Tree $tree -ExpectedInstallLocation $Install
+            return $tree
+        } catch {
+            if ($_.Exception.Message -cne 'DESKTOP_MEMBER_IDENTITY_CHANGED:Untrusted child executable. Restart refused.') { throw }
+            if ($null -eq $first) { $first=$tree }
+        }
+    }
+    if ($null -ne $ExpectedOriginal) {
+        throw 'DESKTOP_EXTERNAL_CHILD_BUSY:An external child remained active before restart.'
+    }
+    throw 'DESKTOP_EXTERNAL_CHILD_BUSY:An external child still exists. No switch was attempted.'
 }
 
 function Test-QuotaTriggersSwitch {
@@ -588,7 +728,9 @@ function Invoke-AutoSwitchAndRestartCore {
     try {
         $activeCheck = & $ActiveQuotaProvider
     } catch {
-        return New-PipelineResult -Status 'FAILED' -ReasonCode 'ACTIVE_QUOTA_CHECK_FAILED' -Detail $_.Exception.Message
+        # Allow only fixed diagnostic codes through the scheduler's redacted summary.
+        $reason = Get-CcQuotaFailureCode $_.Exception.Message
+        return New-PipelineResult -Status 'FAILED' -ReasonCode $reason -Detail 'Active quota could not be verified. No switch attempted.'
     }
 
     if ($null -eq $activeCheck -or (-not [bool]$activeCheck.FreshRefreshVerified)) {
@@ -633,9 +775,12 @@ function Invoke-AutoSwitchAndRestartCore {
     # 2. Candidate refresh + exact full-account double-snapshot bound-card mapping
     $mapped = $null
     try {
-        $mapped = & $CandidateMapProvider $activeCheck
+        $mapped = Invoke-CcCandidateLookup -Active $activeCheck -Map $CandidateMapProvider -Recheck $ActiveQuotaProvider
     } catch {
-        return New-PipelineResult -Status 'FAILED' -ReasonCode 'CANDIDATE_MAPPING_FAILED' -Detail $_.Exception.Message `
+        $mapFailure = if ($_.Exception.Message -cin @('CANDIDATE_RETRY_IDENTITY_CHANGED','CANDIDATE_RETRY_QUOTA_CHANGED')) {
+            $_.Exception.Message
+        } else { 'CANDIDATE_MAPPING_FAILED' }
+        return New-PipelineResult -Status 'FAILED' -ReasonCode $mapFailure -Detail 'No eligible and verified card mapping.' `
             -ActiveCardName ([string]$activeCheck.ActiveCardName) `
             -ActiveAccountHash ([string]$activeCheck.ActiveAccountSha256Prefix) `
             -ActiveRemaining $activePct
@@ -711,7 +856,7 @@ function Invoke-AutoSwitchAndRestartCore {
     $skipContinuation = $false
     if ($null -ne $PreRestartTaskProvider -or $AutoContinueTasks) {
         try {
-            $allTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider)
+            $allTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider $targetKey)
             $selected = $allTasks
             if ($AutoContinueTasks) {
                 if ($targetKey) {
@@ -741,7 +886,10 @@ function Invoke-AutoSwitchAndRestartCore {
             }
             $preTaskIdsStr = (@($preRestartTasks | ForEach-Object { [string]$_.ThreadId }) -join ',')
         } catch {
-            if ($AutoContinueTasks) { return New-PipelineResult -Status BLOCKED -ReasonCode TASK_SCAN_FAILED -Detail 'Task snapshot failed.' }
+            if ($AutoContinueTasks) {
+                $reason = if ($_.Exception.Message -ceq 'TRIGGER_TARGET_UNPROVEN') { 'TRIGGER_TARGET_UNPROVEN' } else { 'TASK_SCAN_FAILED' }
+                return New-PipelineResult -Status BLOCKED -ReasonCode $reason -Detail 'Task snapshot could not verify the original turn.'
+            }
         }
     }
     # 4. Safe Dry-Run exit when -Apply is NOT set
@@ -897,9 +1045,9 @@ function Invoke-AutoSwitchAndRestartCore {
     }
     if ($AutoContinueTasks -or $usageLimitOverrideActive) {
         try {
-            $currentTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider)
+            $currentTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider $targetKey)
             if ($AutoContinueTasks) {
-                $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation)
+                $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation -ExpectedAccount $activeCheck.ActiveAccountSha256Prefix)
             }
             if ($targetKey -and ($preRestartTasks.Count -gt 0 -or $usageLimitOverrideActive)) {
                 $checkTime = ([datetime](& $ClockProvider)).ToUniversalTime()
@@ -1048,8 +1196,8 @@ function Invoke-AutoSwitchAndRestartCore {
     # The card has already switched. On drift preserve the latch and do not close the desktop.
     if ($AutoContinueTasks) {
         try {
-            $currentTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider)
-            $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation)
+            $currentTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider $targetKey)
+            $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation -ExpectedAccount $activeCheck.ActiveAccountSha256Prefix)
         } catch {
             Write-AutoSwitchLatchFile $LatchFilePath 'LOCKED_TASK_SCAN' 'TASK_TARGET_CHANGED'
             return New-PipelineResult -Status UNKNOWN_LOCKED -ReasonCode TASK_TARGET_CHANGED -Detail 'Switch verified. Original turn changed or unavailable. Restart stopped.' `
@@ -1133,7 +1281,8 @@ function Invoke-AutoSwitchAndRestartCore {
         } else {
             $restartDoneUtc = [datetime](& $ClockProvider)
             try {
-                $contRes = & $TaskContinuationProvider $preRestartTasks $restartDoneUtc
+                $launchContext = if ($restartRes.PSObject.Properties['DesktopLaunch']) { $restartRes.DesktopLaunch } else { $null }
+                $contRes = & $TaskContinuationProvider $preRestartTasks $restartDoneUtc $launchContext
             } catch {
                 return New-PipelineResult -Status 'SWITCH_RESTART_OK_CONTINUATION_UNVERIFIED' -ReasonCode 'CONTINUATION_EXEC_FAILED' `
                     -Detail ("Switch and restart succeeded, but task continuation threw: $($_.Exception.Message)") `
@@ -1244,7 +1393,7 @@ $continuationScriptPath = Join-Path $PSScriptRoot 'cc-codex-task-continuation.ps
 $taskLib = New-Module -ArgumentList $continuationScriptPath -ScriptBlock {
     param($source)
     . $source -LoadFunctionsOnly
-    Export-ModuleMember -Function Test-CcExecContext,Find-InterruptedCodexDesktopTasks,Invoke-CodexTaskContinuationCore,Invoke-LiveCodexResumeExecutor,Get-CodexRolloutLifecycleState
+    Export-ModuleMember -Function Test-CcTurnProgress,Test-CcExecContext,Find-InterruptedCodexDesktopTasks,Invoke-CodexTaskContinuationCore,Invoke-LiveCodexResumeExecutor,Get-CodexRolloutLifecycleState
 }
 Import-Module $taskLib -Scope Local -DisableNameChecking
 if ($LoadFunctionsOnly) { return }
@@ -1308,6 +1457,13 @@ namespace CcAutoChain
 
     public static class Win32
     {
+        [StructLayout(LayoutKind.Sequential)] private struct InputInfo { public uint Size; public uint Tick; }
+        [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref InputInfo info);
+        public static long ReadInputStamp() {
+            var info = new InputInfo { Size = (uint)Marshal.SizeOf(typeof(InputInfo)) };
+            if (!GetLastInputInfo(ref info)) return -1L;
+            return (long)info.Tick;
+        }
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -1357,21 +1513,23 @@ function Get-LiveTauriWindowOptionalRestore {
 
     $procs = @(Get-Process -Name 'cc-switch' -ErrorAction SilentlyContinue)
     $pids  = [int[]]@($procs | ForEach-Object { [int]$_.Id })
-    $wins  = if ($pids.Length -eq 1) { [CcAutoChain.Win32]::GetTopWindowsForPid($pids[0]).ToArray() } else { @() }
+    $wins = @()
+    if ($pids.Length -eq 1) { $wins = [CcAutoChain.Win32]::GetTopWindowsForPid($pids[0]).ToArray() }
 
     if ($AllowRestore -and $pids.Length -eq 1) {
         $tauri = @($wins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
         if ($tauri.Count -eq 1 -and $tauri[0].Hwnd -ne 0 -and ((-not [bool]$tauri[0].IsVisible) -or [bool]$tauri[0].IsIconic)) {
-            [void][CcAutoChain.Win32]::RestoreWindow([long]$tauri[0].Hwnd)
+            $originalHwnd = [long]$tauri[0].Hwnd
+            [void][CcAutoChain.Win32]::RestoreWindow($originalHwnd)
             $deadline = [datetime]::UtcNow.AddMilliseconds(2500)
             do {
                 Start-Sleep -Milliseconds 200
                 $wins = [CcAutoChain.Win32]::GetTopWindowsForPid($pids[0]).ToArray()
                 $tauri = @($wins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+                if ($tauri.Count -gt 1 -or ($tauri.Count -eq 1 -and $tauri[0].Hwnd -ne $originalHwnd)) { throw 'WINDOW_ERROR:Window changed during restore.' }
                 if ($tauri.Count -eq 1 -and [bool]$tauri[0].IsVisible -and (-not [bool]$tauri[0].IsIconic)) { break }
             } while ([datetime]::UtcNow -lt $deadline)
-            Start-Sleep -Milliseconds 600
-            $wins = [CcAutoChain.Win32]::GetTopWindowsForPid($pids[0]).ToArray()
+            if ($tauri.Count -ne 1 -or $tauri[0].Hwnd -ne $originalHwnd) { throw 'WINDOW_ERROR:Restore timed out.' }
         }
     }
     return Select-UniqueCcSwitchTauriWindow -CcSwitchPids $pids -TopWindows $wins
@@ -1466,60 +1624,58 @@ function Read-LiveCardSummaryByName {
 }
 
 function Ensure-OnCodexCardPage {
-    param([Parameter(Mandatory = $true)][long]$Hwnd)
-
-    $root  = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    param([long]$Hwnd,[int]$ExpectedPid,[switch]$ReadOnlyNoNavigate)
     $scope = [System.Windows.Automation.TreeScope]::Descendants
-    $cond  = [System.Windows.Automation.Condition]::TrueCondition
-    $btnT  = [System.Windows.Automation.ControlType]::Button
-    $txtT  = [System.Windows.Automation.ControlType]::Text
-
-    $saveWord   = -join @([char]0x4FDD, [char]0x5B58)
-    $cancelWord = -join @([char]0x53D6, [char]0x6D88)
-
-    function Test-IsCodexTabSelected {
-        param($RootEl)
-        $els = @($RootEl.FindAll($scope, $cond))
-        $codexNavSelected = @($els | Where-Object {
-            $_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq 'Codex' -and ([string]$_.Current.ClassName -like '*bg-selected*')
-        }).Count -ge 1
-        return $codexNavSelected
-    }
-
-    if (Test-IsCodexTabSelected -RootEl $root) {
+    $cond = [System.Windows.Automation.Condition]::TrueCondition
+    $btnT = [System.Windows.Automation.ControlType]::Button
+    $saveWord = -join @([char]0x4FDD,[char]0x5B58)
+    $cancelWord = -join @([char]0x53D6,[char]0x6D88)
+    $observePage = {
+        $currentWin = Get-LiveTauriWindowOptionalRestore
+        if ($currentWin.Hwnd -ne $Hwnd -or $currentWin.ProcessId -ne $ExpectedPid) { return @{Kind='DRIFT'} }
         try {
-            [void](Read-LiveCardSummaryByName -Hwnd $Hwnd)
-            return
-        } catch {}
-    }
-
-    # Only navigate via Codex button if NO real edit dialog is open
-    # (Note: Auth Center itself has an offscreen login-method ComboBox, so check visible Save/Cancel buttons)
-    $all = @($root.FindAll($scope, $cond))
-    $editOpen = @($all | Where-Object {
-        (-not [bool]$_.Current.IsOffscreen) -and (
-            ($_.Current.ControlType -eq $btnT -and ([string]$_.Current.Name).StartsWith($saveWord, [System.StringComparison]::Ordinal)) -or
-            ($_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq $cancelWord)
-        )
-    }).Count
-    if ($editOpen -gt 0) {
-        throw 'An edit dialog/form is open; close it before running.'
-    }
-    $codexBtns = @($all | Where-Object { $_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq 'Codex' })
-    if ($codexBtns.Count -ne 1 -or $codexBtns[0].Current.IsOffscreen -or !$codexBtns[0].Current.IsEnabled) {
-        throw "Cannot uniquely locate Codex navigation button (count=$($codexBtns.Count))."
-    }
-    $codexBtns[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    for ($i = 0; $i -lt 25; $i++) {
-        Start-Sleep -Milliseconds 200
-        if (Test-IsCodexTabSelected -RootEl $root) {
-            try {
-                [void](Read-LiveCardSummaryByName -Hwnd $Hwnd)
-                return
-            } catch { continue }
+            # A WebView can be replaced during a restore. Never reuse a stale root.
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+            if ($null -eq $root) { return @{Kind='PENDING'} }
+            if ($root.Current.ProcessId -ne $ExpectedPid) { return @{Kind='DRIFT'} }
+            $elements = @($root.FindAll($scope,$cond))
+            $dialog = @($elements | Where-Object {
+                !$_.Current.IsOffscreen -and $_.Current.ControlType -eq $btnT -and
+                (([string]$_.Current.Name).StartsWith($saveWord,[StringComparison]::Ordinal) -or $_.Current.Name -ceq $cancelWord)
+            })
+            if ($dialog.Count) { return @{Kind='EDIT'} }
+            $nav = @($elements | Where-Object { $_.Current.ControlType -eq $btnT -and $_.Current.Name -ceq 'Codex' })
+            if ($nav.Count -gt 1) { return @{Kind='AMBIGUOUS'} }
+            if (!$nav.Count -or $nav[0].Current.IsOffscreen) { return @{Kind='PENDING'} }
+            if ([string]$nav[0].Current.ClassName -notlike '*bg-selected*') {
+                if (!$nav[0].Current.IsEnabled) { return @{Kind='PENDING'} }
+                return @{ Kind='NAVIGATE'; Key=($nav[0].GetRuntimeId() -join '.'); Button=$nav[0] }
+            }
+            $summaryNow = Read-LiveCardSummaryByName -Hwnd $Hwnd
+            if (!$summaryNow.ActiveCard -or !$summaryNow.ActiveCard.AccountHash) { return @{Kind='PENDING'} }
+            $card = $summaryNow.ActiveCard
+            return @{ Kind='READY'; Key=($card.AccountHash + '|' + $card.CardName); Summary=$summaryNow }
+        } catch {
+            if ($_.Exception.Message -eq 'DUPLICATE_CARD_NAME') { return @{Kind='AMBIGUOUS'} }
+            if ($_.Exception.Message -like 'PAGE_ERROR:An edit*') { return @{Kind='EDIT'} }
+            if ($_.Exception.Message -like 'PAGE_ERROR:*' -or
+                $_.Exception.GetBaseException() -is [System.Windows.Automation.ElementNotAvailableException] -or
+                $_.Exception.GetBaseException() -is [Runtime.InteropServices.COMException]) { return @{Kind='PENDING'} }
+            throw
         }
     }
-    throw 'Timed out waiting for Codex card list page.'
+    $navigatePage = if ($ReadOnlyNoNavigate) {
+        { param($view) throw 'PAGE_ERROR:Codex card page is no longer active.' }
+    } else {
+        {
+            param($view)
+            $button = $view.Button
+            if (!$button.Current.IsEnabled -or $button.Current.IsOffscreen -or $button.Current.Name -cne 'Codex' -or
+                ($button.GetRuntimeId() -join '.') -cne $view.Key) { throw 'PAGE_ERROR:Codex button changed.' }
+            $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        }
+    }
+    return Wait-CcCardPageReady $observePage $navigatePage
 }
 
 function Get-OpenAICodexPackageInfo {
@@ -1562,8 +1718,7 @@ try {
 
     $activeQuotaProvider = {
         $win = Get-LiveTauriWindowOptionalRestore -AllowRestore:$RestoreWindowIfMinimized
-        Ensure-OnCodexCardPage -Hwnd $win.Hwnd
-        $summary = Read-LiveCardSummaryByName -Hwnd $win.Hwnd
+        $summary = Ensure-OnCodexCardPage -Hwnd $win.Hwnd -ExpectedPid $win.ProcessId
         if ($null -eq $summary.ActiveCard -or [string]::IsNullOrWhiteSpace($summary.ActiveCard.AccountHash)) {
             throw 'Active Codex card does not expose a unique bound full account.'
         }
@@ -1644,8 +1799,11 @@ try {
 
     $codexTreeProvider = {
         $pkgInfo = Get-OpenAICodexPackageInfo
-        $allProcs = @(Get-CimInstance Win32_Process)
-        return Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid
+        $readDesktop = {
+            $allProcs = @(Get-CimInstance Win32_Process)
+            return Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid
+        }
+        return Wait-CcTrustedDesktopTree -ReadTree $readDesktop -Install $pkgInfo.InstallLocation
     }
 
     $confirmProvider = {
@@ -1669,8 +1827,8 @@ try {
     $preSwitchVerifyProvider = {
         param($mapped)
         $win = Get-LiveTauriWindowOptionalRestore -AllowRestore:$RestoreWindowIfMinimized
-        $sum = Read-LiveCardSummaryByName -Hwnd $win.Hwnd
         if ($win.Hwnd -ne $mapped.WindowHwnd -or $win.ProcessId -ne $mapped.WindowProcessId) { throw 'WINDOW_CHANGED' }
+        $sum = Ensure-OnCodexCardPage -Hwnd $win.Hwnd -ExpectedPid $win.ProcessId -ReadOnlyNoNavigate
         if ($sum.ActiveTotal -ne 1 -or $null -eq $sum.ActiveCard) {
             return [pscustomobject]@{ StillValid = $false; Detail = 'Active card marker is no longer uniquely 1.' }
         }
@@ -1730,11 +1888,13 @@ try {
 
     $codexRestartProvider = {
         param($initialTree, $preTasksForEarlyResume, $earlyResumeCallback)
-        # Re-resolve fresh process tree right before stopping
-        $pkgInfo  = Get-OpenAICodexPackageInfo
-        $allProcs = @(Get-CimInstance Win32_Process)
-        $liveTree = Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid
-        Assert-CcOriginalDesktop $initialTree $liveTree
+        # Re-resolve fresh process tree right before stopping (wait briefly for transient external children)
+        $pkgInfo = Get-OpenAICodexPackageInfo
+        $readLiveTree = {
+            $allProcs = @(Get-CimInstance Win32_Process)
+            return Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid
+        }
+        $liveTree = Wait-CcTrustedDesktopTree -ReadTree $readLiveTree -Install $pkgInfo.InstallLocation -ExpectedOriginal $initialTree
         $rootPid = [int]$liveTree.RootPid
         $treePids = @($liveTree.TreePids)
         $protPids = @($liveTree.ProtectedPids)
@@ -1830,6 +1990,8 @@ try {
             $firstTid = [string](@($preTasksForEarlyResume)[0].ThreadId)
             $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\chatgpt-desktop.exe'
             if ($firstTid -cmatch '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' -and (Test-Path -LiteralPath $aliasPath -PathType Leaf)) {
+                $launchInput = [CcAutoChain.Win32]::ReadInputStamp()
+                $launchTime = [datetime]::UtcNow
                 Start-Process -FilePath $aliasPath -ArgumentList @('--single-argument', ("codex://threads/" + $firstTid))
                 $launchedViaDeepLink = $true
             }
@@ -1875,7 +2037,13 @@ try {
             [string]$_.CommandLine -match '\bapp-server\b'
         })
         if ($newTree.RootPid -ne $newRootPid -or $servers.Count -ne 1 -or $newTree.CreatedUtc -le $liveTree.CreatedUtc) { throw 'DESKTOP_SERVER_UNVERIFIED' }
-        return [pscustomobject]@{ RestartVerified = $true; NewRootPid = $newRootPid; ReasonCode = 'OK'; Detail = "Relaunched OpenAI.Codex desktop cleanly (new root PID=$newRootPid)."; EarlyContinuationResult = $earlyContRes }
+        $launch = $null
+        if ($launchedViaDeepLink -and $launchInput -ge 0 -and $newTree.CreatedUtc -ge $launchTime.AddMilliseconds(-1)) {
+            $launch = [pscustomobject]@{ RootPid=$newRootPid; CreatedUtc=$newTree.CreatedUtc
+                InputTick=$launchInput; ThreadId=$firstTid; RequestedUtc=$launchTime }
+        }
+        return [pscustomobject]@{ RestartVerified=$true; NewRootPid=$newRootPid; ReasonCode='OK'; Detail='Desktop restart verified.'
+            EarlyContinuationResult=$earlyContRes; DesktopLaunch=$launch }
     }
 
     $sessionsRootPath = Join-Path (Join-Path $env:USERPROFILE '.codex') 'sessions'
@@ -1900,7 +2068,8 @@ try {
     $restoreFlg  = [bool]$RestoreWindowIfMinimized
 
     $taskContinuationProvider = {
-        param($tasks, $restartDoneUtc)
+        param($tasks, $restartDoneUtc, $launchContext = $null)
+        $launchCopy = $launchContext
         $rdUtc   = $restartDoneUtc
         $fnExec  = $liveExecFn
         $fnState = $liveStateFn
@@ -1917,7 +2086,7 @@ try {
             -RolloutStateProvider ({ param($p) & $fnState -FilePath $p }.GetNewClosure()) `
             -ResumeExecutor ({
                 param($t, $m, $pr)
-                & $fnExec -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $rdUtc -WaitForCompletion:$wtFlg -RestoreWindowIfMinimized:$rsFlg
+                & $fnExec -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $rdUtc -WaitForCompletion:$wtFlg -RestoreWindowIfMinimized:$rsFlg -DesktopLaunch $launchCopy
             }.GetNewClosure())
     }
 

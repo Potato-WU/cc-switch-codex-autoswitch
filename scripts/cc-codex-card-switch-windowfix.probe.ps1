@@ -99,6 +99,12 @@ function Assert-CcFinalBinding($Expected,$Now) {
     if ($Expected.ActiveAccountSha256Prefix -ceq $Expected.AccountSha256Prefix) { throw 'SAME_ACCOUNT' }
 }
 
+function Assert-CcProbeWindow($Window,[long]$ExpectedHandle,[int]$ExpectedPid) {
+    if (!$Window -or !$ExpectedHandle -or $ExpectedPid -le 0 -or $Window.Hwnd -ne $ExpectedHandle -or
+        $Window.ProcessId -ne $ExpectedPid -or $Window.ClassName -cne 'Tauri Window' -or
+        $Window.Title -cne 'CC Switch') { throw 'SWITCH_IDENTITY_CHANGED:Window' }
+}
+
 if ($LoadFunctionsOnly) {
     return
 }
@@ -213,7 +219,8 @@ $cancelWord  = -join @([char]0x53D6, [char]0x6D88)
 $loginWord   = -join @([char]0x767B, [char]0x5F55, [char]0x65B9, [char]0x5F0F)
 $refreshWord = -join @([char]0x5237, [char]0x65B0)
 
-# 1. Dynamically locate the unique visible, non-minimized Tauri Window / CC Switch for the single cc-switch PID
+if ($Apply -and $null -eq $ExpectedBinding) { throw 'MISSING_SWITCH_IDENTITY' }
+# Retain the original identity across restore and final selection.
 $procs = @(Get-Process -Name 'cc-switch' -ErrorAction SilentlyContinue)
 $pids  = [int[]]@($procs | ForEach-Object { [int]$_.Id })
 $topWins = @()
@@ -222,21 +229,27 @@ if ($pids.Length -eq 1) {
     if ($RestoreWindowIfMinimized) {
         $tauri = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
         if ($tauri.Count -eq 1 -and $tauri[0].Hwnd -ne 0 -and ((-not [bool]$tauri[0].IsVisible) -or [bool]$tauri[0].IsIconic)) {
-            [void][CcSwitchProbeWinFix.Win32Enum]::RestoreWindow([long]$tauri[0].Hwnd)
+            $original = [long]$tauri[0].Hwnd
+            if ($Apply) { Assert-CcProbeWindow $tauri[0] $ExpectedBinding.WindowHwnd $ExpectedBinding.WindowProcessId }
+            [void][CcSwitchProbeWinFix.Win32Enum]::RestoreWindow($original)
             $restoreDeadline = [datetime]::UtcNow.AddMilliseconds(2500)
             do {
                 Start-Sleep -Milliseconds 200
                 $topWins = [CcSwitchProbeWinFix.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
                 $tauri = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
-                if ($tauri.Count -eq 1 -and [bool]$tauri[0].IsVisible -and (-not [bool]$tauri[0].IsIconic)) { break }
+                if ($tauri.Count -ne 1) { throw 'SWITCH_IDENTITY_CHANGED:Window' }
+                Assert-CcProbeWindow $tauri[0] $original $pids[0]
+                if ($tauri[0].IsVisible -and !$tauri[0].IsIconic) { break }
             } while ([datetime]::UtcNow -lt $restoreDeadline)
             Start-Sleep -Milliseconds 600
             $topWins = [CcSwitchProbeWinFix.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
+            $restored = Select-UniqueCcSwitchTauriWindow -CcSwitchPids $pids -TopWindows $topWins
+            Assert-CcProbeWindow $restored $original $pids[0]
         }
     }
 }
 $selectedWin = Select-UniqueCcSwitchTauriWindow -CcSwitchPids $pids -TopWindows $topWins
-
+if ($Apply) { Assert-CcProbeWindow $selectedWin $ExpectedBinding.WindowHwnd $ExpectedBinding.WindowProcessId }
 $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$selectedWin.Hwnd)
 $all  = @($root.FindAll($scope, $condition))
 

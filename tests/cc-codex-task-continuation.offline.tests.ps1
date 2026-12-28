@@ -161,6 +161,49 @@ try {
     Assert-Equal $stHuge.UnfinishedTurnId 'turn-huge-open' '1F: exact turn_id found beyond 2MB window'
     Assert-Equal $stHuge.SandboxType 'danger-full-access' '1F: captures original sandbox_policy'
     Assert-Equal $stHuge.ApprovalPolicy 'never' '1F: captures original approval_policy'
+    # 1F2: a limit failure can be inside the 512 KiB window while its start is far outside.
+    # Plain activity advances LastActivityTsUtc only. It must never change the open-turn pin.
+    $noise = New-EvLine -Ts '2026-12-27T16:08:25.000Z' -PayloadType 'token_count'
+    [IO.File]::AppendAllText($fHugeTail, $noise + [Environment]::NewLine)
+    $progress = Get-CodexRolloutLifecycleState -FilePath $fHugeTail
+    Assert-True ($progress.LastActivityTsUtc -gt $stHuge.LastActivityTsUtc) 'Ordinary quota activity advances'
+    Assert-Equal $progress.LastEventTimestampUtc $stHuge.LastEventTimestampUtc 'Same turn lifecycle time is stable'
+    Assert-True (Test-CcSameOpenTurn $stHuge $progress) 'Ordinary token event does not invalidate the open turn'
+    $terminalLimit = New-EvLine -Ts '2026-12-27T16:08:30.000Z' -PayloadType 'task_complete' -TurnId 'turn-huge-open' -ErrorObj @{codex_error_info='usage_limit_exceeded'}
+    [IO.File]::AppendAllText($fHugeTail, $terminalLimit + [Environment]::NewLine)
+    $limited = Get-CodexRolloutLifecycleState -FilePath $fHugeTail
+    Assert-Equal $limited.State 'FAILED_USAGE_LIMIT' 'Limit at EOF detected'
+    Assert-Equal $limited.LastStartedTurnId $stHuge.UnfinishedTurnId 'Start recovered outside two smaller windows'
+    Assert-Equal $limited.LastStartedTsUtc $stHuge.LastStartedTsUtc 'Retain true original start time'
+    Assert-Equal $limited.LastEventTurnId $limited.LastStartedTurnId 'Start and failure refer to the same turn'
+    Assert-True (Test-CcSameOpenTurn $stHuge $limited) 'Large same-turn limit transition remains eligible'
+    $capped = Get-CodexRolloutLifecycleState -FilePath $fHugeTail -TailWindowsBytes @(524288,2097152)
+    Assert-Equal $capped.State 'UNKNOWN' 'A start beyond the scan cap cannot authorize a limit transition'
+    Assert-True (!(Test-CcSameOpenTurn $stHuge $capped)) 'Bounded scan cannot substitute a timestamp'
+    foreach ($badCase in @('orphan','wrongTurn','wrongTime','noTime','missingTurn','alreadyClosed')) {
+        $events = [Collections.Generic.List[string]]::new()
+        $startId = if ($badCase -eq 'wrongTurn') { 'previous-id' } else { 'turn-huge-open' }
+        $startAt = if ($badCase -eq 'wrongTime') { '2026-12-27T16:09:00.000Z' } elseif ($badCase -eq 'noTime') { '' } else { '2026-12-27T15:52:00.000Z' }
+        if ($badCase -ne 'orphan') { $events.Add((New-EvLine -Ts $startAt -PayloadType 'task_started' -TurnId $startId)) }
+        if ($badCase -eq 'alreadyClosed') { $events.Add((New-EvLine -Ts '2026-12-27T16:07:00.000Z' -PayloadType 'task_complete' -TurnId $startId)) }
+        if ($badCase -eq 'missingTurn') {
+            $events.Add((New-EvLine -Ts '2026-12-27T16:08:30.000Z' -PayloadType 'task_complete' -ErrorObj @{codex_error_info='usage_limit_exceeded'}))
+        } else { $events.Add($terminalLimit) }
+        $badPath = Write-SynthRollout -FileName 'rollout-unproven.jsonl' -ThreadId '13131313-1313-1313-1313-131313131313' -EventLines $events.ToArray() -ForceMtimeUtc $nowUtc
+        $unproven = Get-CodexRolloutLifecycleState -FilePath $badPath
+        Assert-Equal $unproven.State 'UNKNOWN' "Untrusted limit start blocked: $badCase"
+        Assert-Equal $unproven.LastEventReason 'ROLLOUT_LIMIT_START_UNPROVEN' "Reason retained for $badCase"
+        Assert-True (!$unproven.UnfinishedTurnId -and !$unproven.LastStartedTsUtc -and !$unproven.LastStartedTurnId -and !$unproven.LimitAccountHash) "No authority for $badCase"
+    }
+    (Get-Item -LiteralPath $fHugeTail).LastWriteTimeUtc = $nowUtc
+    $incomplete = Find-InterruptedCodexDesktopTasks -SessionsRoot $sessRoot -LookbackMinutes 60 -ReferenceNowUtc $nowUtc
+    Assert-Equal $incomplete.Status 'OK' 'A single unprovable turn cannot block unrelated threads'
+    Assert-Equal @($incomplete.UnfinishedTasks | Where-Object { $_.RolloutPath -eq $badPath }).Count 0 'Unsafe turn excluded'
+    Assert-Equal @($incomplete.UnfinishedTasks | Where-Object { $_.RolloutPath -eq $fHugeTail }).Count 1 'Verified limit retained despite unrelated malformed event'
+    Assert-Equal @($incomplete.UnprovenLimits).Count 1 'A missing start is not silently treated as completion'
+    Assert-Equal $incomplete.UnprovenLimits[0].ThreadId $unproven.ThreadId 'Preserve correlation only for the excluded target'
+    Remove-Item -LiteralPath $badPath -Force
+
     Remove-Item -LiteralPath $fHugeTail -Force
     # Exercise the actual 64 MiB step: the start is approximately 63 MiB behind EOF.
     $tail64 = Join-Path $tempRoot 'tail64.jsonl'
@@ -604,6 +647,12 @@ try {
     $origTurn = $preBig.PSObject.Copy()
     $origTurn.State = 'IN_PROGRESS'
     $origTurn | Add-Member -NotePropertyName LastStartedTsUtc -NotePropertyValue $origTurn.LastEventTimestampUtc -Force
+    $progressed=$origTurn.PSObject.Copy()
+    $progressed.LastEventTimestampUtc = $origTurn.LastEventTimestampUtc.AddSeconds(2)
+    $progressed.FileLength+=12
+    Assert-True (Test-CcSameOpenTurn $origTurn $progressed) 'Same active turn with proven start and file growth'
+    $progressed.LastStartedTurnId='different'
+    Assert-True (!(Test-CcSameOpenTurn $origTurn $progressed)) 'A different start ID cannot authorize a later event'
     $sameLimit = $origTurn.PSObject.Copy()
     $sameLimit.State = 'FAILED_USAGE_LIMIT'
     $sameLimit.FileLength = $origTurn.FileLength + 256
@@ -663,6 +712,7 @@ try {
                 if ($t2 -eq 'tier2SendForeignUuid') { $sTid = $tidB; $sSt = 'MATCHED' }
                 if ($t2 -eq 'tier2SendConflictAfterSet' -and $b2.Writes -gt 0) { $sTid = $tidB; $sSt = 'MATCHED' }
                 [pscustomobject]@{
+                    LaunchContinuous=$true; SelectionKey='pid|window|sidebar-1'
                     ThreadId = $eTid; UiThreadState = $eSt; DeepLinkVerified = $dl; TitleUniqueInIndex = $uq
                     ThreadTitle = 'Unique Review Alpha Task'; ComposerId = 'ed-t2'; LockedByOtherApp = $false
                     ComposerCount = 1; ComposerEnabled = $true; ComposerReadOnly = $false; ComposerTextTrimmed = $b2.Text
@@ -690,6 +740,377 @@ try {
             Assert-Equal $b2.Sends 0 "Tier-2 sends 0 for $t2"
         }
     }
+    # No-ID continuity must not survive a desktop change, a second indexed row, or intervening input.
+    $now = [datetime]::new(2026,12,27,18,20,0,[DateTimeKind]::Utc)
+    $launch = [pscustomobject]@{RootPid=8152;ThreadId=$tidA;CreatedUtc=$now.AddSeconds(-4);RequestedUtc=$now.AddSeconds(-5);InputTick=17L}
+    Assert-True (Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 17 $now) 'Fresh idle launch'
+    Assert-True (!(Test-CcLaunchContinuity $launch $tidB 8152 $launch.CreatedUtc 17 $now)) 'Foreign launch'
+    Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 18 $now)) 'Input changed after launch'
+    Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8153 $launch.CreatedUtc 17 $now)) 'Different root'
+    Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8152 $now 17 $now)) 'Reused root'
+    Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 17 $now.AddSeconds(61))) 'Expired launch'
+    Assert-True (!(Test-CcLaunchContinuity $null $tidA 8152 $launch.CreatedUtc 17 $now)) 'No launch ticket'
+    Assert-True (Test-CcRootCmdMatchesThreadDeepLink "synthetic --single-argument codex://threads/$tidA" $tidA) 'Exact launch'
+    Assert-True (!(Test-CcRootCmdMatchesThreadDeepLink "synthetic codex://threads/$tidA codex://threads/$tidB" $tidA)) 'Multiple links'
+    Assert-True (!(Test-CcRootCmdMatchesThreadDeepLink "synthetic text=codex://threads/$tidA" $tidA)) 'Embedded link'
+    $nav = [pscustomobject]@{Selected=$true; Visible=$true; Title='Unique Review Alpha Task';RuntimeId='item-a';ThreadId='';Conflict=$false}
+    Assert-Equal (Get-CcUniqueSelectedRow @($nav) $nav.Title $tidA) 'item-a' 'One selected sidebar row'
+    $otherNav=$nav.PSObject.Copy(); $otherNav.Selected=$false
+    Assert-Equal (Get-CcUniqueSelectedRow @($nav,$otherNav) $nav.Title $tidA) '' 'Stale index cannot hide a duplicate sidebar row'
+    $otherNav.Selected=$true; $otherNav.ThreadId=$tidB
+    Assert-Equal (Get-CcUniqueSelectedRow @($otherNav) $nav.Title $tidA) '' 'Explicitly foreign selected sidebar item'
+    $otherNav.ThreadId='';$otherNav.Title='Unique Review...'
+    Assert-Equal (Get-CcUniqueSelectedRow @($otherNav) $nav.Title $tidA) '' 'Truncated sidebar item'
+    $otherNav.Title=$nav.Title; $otherNav.Visible=$false
+    Assert-Equal (Get-CcUniqueSelectedRow @($otherNav) $nav.Title $tidA) '' 'Offscreen selected item'
+    $testIndex = Join-Path $tempRoot 'mock-index'
+    [void][IO.Directory]::CreateDirectory($testIndex)
+    $indexFile = Join-Path $testIndex 'session_index.jsonl'
+    $recordA = @{id=$tidA;thread_name=$nav.Title} | ConvertTo-Json -Compress
+    $recordB = @{id=$tidB;thread_name=$nav.Title} | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($indexFile, $recordA + [Environment]::NewLine)
+    Assert-Equal (Get-CodexSessionIndexLatestTitles $testIndex).Count 1 'Complete synthetic index'
+    [IO.File]::AppendAllText($indexFile,$recordB)
+    Assert-Equal (Get-CodexSessionIndexLatestTitles $testIndex).Count 0 'Uncommitted line refused'
+    [IO.File]::AppendAllText($indexFile,[Environment]::NewLine)
+    Assert-True (!(Test-CodexThreadTitleUniqueInIndex $tidA $nav.Title $nav.Title (Get-CodexSessionIndexLatestTitles $testIndex))) 'Newly added duplicate detected'
+    [IO.File]::AppendAllText($indexFile,'{' + [Environment]::NewLine)
+    Assert-Equal (Get-CodexSessionIndexLatestTitles $testIndex).Count 0 'Malformed line refused'
+    foreach ($variant in @('staleIndex','missingSelection','intervention','lostUuid','changedSelection','newDuplicate','staleAfterSet','staleLaunch','changedTitle','inputAfterSet')) {
+        $state = @{Writes=0;Clears=0;Sends=0;Text='';ActiveKey='item-a'}
+        $argsUi = @{
+            ExpectedThreadId=$tidA; ExpectedTitle=$nav.Title; PromptText='synthetic'; MaxReadyChecks=1; MaxSendReadyChecks=1; PollDelayMs=0
+            SnapshotProvider={
+                $valid = ($variant -notin @('intervention','staleLaunch'))
+                $key = if ($variant -in @('staleIndex','missingSelection')) { '' } else { 'item-a' }
+                $uniq=$true; $idVal=''; $mode='NONE'; $tit=$nav.Title; $sid=''
+                if ($variant -eq 'lostUuid' -and !$state.Writes) { $idVal=$tidA; $sid=$tidA; $mode='MATCHED' }
+                if ($state.Writes) {
+                    if ($variant -eq 'changedSelection') { $key='item-b' }
+                    if ($variant -eq 'newDuplicate') { $uniq=$false }
+                    if ($variant -eq 'staleAfterSet') { $key='' }
+                    if ($variant -eq 'changedTitle') { $tit='Unique Review...' }
+                    if ($variant -eq 'inputAfterSet') { $valid=$false }
+                }
+                [pscustomobject]@{ThreadId=$idVal;UiThreadState=$mode;DeepLinkVerified=$true;TitleUniqueInIndex=$uniq;LaunchContinuous=$valid;SelectionKey=$key
+                    ThreadTitle=$tit;ComposerId='same';LockedByOtherApp=$false;ComposerCount=1;ComposerEnabled=$true;ComposerReadOnly=$false
+                    ComposerTextTrimmed=$state.Text;SendThreadId=$sid;SendUiThreadState=$mode;SendButtonCount=1;SendButtonEnabled=$true}
+            }
+            SetComposerText={param($text) if ($text){$state.Writes++}else{$state.Clears++};$state.Text=$text}
+            InvokeSendButton={ $state.Sends++ }
+        }
+        $guarded = Invoke-CodexDesktopUiSendCore @argsUi
+        if ($variant -in @('intervention','staleLaunch')) { Assert-Equal $guarded.ReasonCode 'DESKTOP_LAUNCH_OR_INPUT_CHANGED' 'No ambiguous-title misreport' }
+        if ($variant -in @('staleIndex','missingSelection')) { Assert-Equal $guarded.ReasonCode 'DESKTOP_SIDEBAR_UNPROVEN' 'Sidebar unavailable is distinct' }
+        if ($variant -eq 'inputAfterSet') { Assert-Equal $guarded.ReasonCode 'DESKTOP_INPUT_CHANGED_AFTER_WRITE' 'Input changed after injection' }
+        Assert-True (!$guarded.InvokedOk) "No stale proof accepted: $variant"
+        Assert-Equal $state.Sends 0 "Zero sends: $variant"
+        Assert-Equal $state.Clears 0 "Do not clear changed editor: $variant"
+        Assert-Equal $state.Writes ([int]($variant -notin @('staleIndex','missingSelection','intervention','staleLaunch'))) "Expected write checkpoint: $variant"
+    }
+    # Standalone helper compilation only. Do not call any Win32 entry point.
+    Ensure-CodexDesktopUiWin32Helper
+    $clockMethod = [CcCodexDesktopUi.Win32].GetMethod('ReadInputStamp')
+    Assert-True ($null -ne $clockMethod -and $clockMethod.IsStatic) 'The standalone helper owns its input clock'
+    Assert-True (!([IO.File]::ReadAllText($scriptPath).Contains('[CcAutoChain.Win32]'))) 'No dependency on the pipeline type'
+
+    $realClass = 'sidebar-item px-2 [--color-text:var(--color-text-emphasis)]'
+    Assert-True (Test-CcSidebarSelected $realClass) 'Selected Chromium sidebar class'
+    Assert-True (Test-CcSidebarSelected 'group/sidebar-item [--color-text: var(--color-text-emphasis)] x') 'Emphasis token with whitespace'
+    Assert-True (Test-CcSidebarSelected 'sidebar-item --color-text:var(--color-text-emphasis)') 'Bare exact emphasis declaration'
+    Assert-True (Test-CcSidebarSelected 'sidebar-item' $true) 'Native selection preferred'
+    Assert-True (!(Test-CcSidebarSelected $realClass $false)) 'Native negative overrides CSS'
+    foreach ($notSelected in @('sidebar-item hover:[--color-text:var(--color-text-emphasis)]',
+        'sidebar-item [--color-text:var(--color-text-primary)]','content [--color-text:var(--color-text-emphasis)]',
+        'sidebar-item [--color-text:var(--color-text-emphasis)]-extra','sidebar-item group-hover:active','fake-sidebar-item active')) {
+        Assert-True (!(Test-CcSidebarSelected $notSelected)) 'Reject unrelated/conditional style'
+    }
+    $label='Synthetic long title primary'
+    $rowCut=[pscustomobject]@{Title='Synthetic long title...';Selected=(Test-CcSidebarSelected $realClass);RuntimeId='row-1';Visible=$true;ThreadId='';Conflict=$false}
+    $mapOk=@{$tidA=$label; $tidB='Other synthetic document'}
+    Assert-Equal (Get-CcUniqueSelectedRow @($rowCut) $label $tidA $mapOk) 'row-1' 'Truncated selection with unique current index'
+    $matchTwo=@{$tidA=$label; $tidB='Synthetic long title secondary'}
+    Assert-Equal (Get-CcUniqueSelectedRow @($rowCut) $label $tidA $matchTwo) '' 'Unique toolbar cannot mask an ambiguous sidebar prefix'
+    Assert-Equal (Get-CcUniqueSelectedRow @($rowCut) $label $tidA) '' 'No index no truncation match'
+    $unselected=$rowCut.PSObject.Copy()
+    $unselected.Selected=$false
+    Assert-Equal (Get-CcUniqueSelectedRow @($rowCut,$unselected) $label $tidA $mapOk) '' 'Duplicate sidebar rows blocked'
+    $rowCut.Title='Tiny...'
+    Assert-Equal (Get-CcUniqueSelectedRow @($rowCut) $label $tidA $mapOk) '' 'Short truncated prefix blocked'
+    $blankA=@{id=$tidA;thread_name=''}|ConvertTo-Json -Compress
+    $blankB=@{id=$tidB;thread_name='  '}|ConvertTo-Json -Compress
+    $mapBlank=Get-CodexSessionIndexLatestTitles -IndexLines @($recordA,$blankB)
+    Assert-Equal $mapBlank.Count 1 'Unrelated untitled row does not invalidate the target'
+    Assert-True $mapBlank.ContainsKey($tidA) 'Target still present'
+    $mapBlank=Get-CodexSessionIndexLatestTitles -IndexLines @($recordA,$recordB,$blankA)
+    Assert-True (!$mapBlank.ContainsKey($tidA)) 'Empty replacement cannot restore an older target title'
+    Assert-True (!(Test-CodexThreadTitleUniqueInIndex $tidA $nav.Title $nav.Title $mapBlank)) 'Target with empty title refused'
+    Assert-Equal (Get-CodexSessionIndexLatestTitles -IndexLines @($recordA,'{"id":"bad","thread_name":""}')).Count 0 'Bad ID still invalidates index'
+    $snapBad=[pscustomobject]@{UiThreadState='NONE';DeepLinkVerified=$true;LaunchContinuous=$false;TitleUniqueInIndex=$false;SelectionKey='';IndexAvailable=$false}
+    Assert-Equal (Get-CcEditorFailureCode $snapBad) 'DESKTOP_LAUNCH_OR_INPUT_CHANGED' 'Intervention reported before unchecked index'
+    $snapBad.LaunchContinuous=$true
+    Assert-Equal (Get-CcEditorFailureCode $snapBad) 'DESKTOP_INDEX_UNAVAILABLE' 'No current index'
+    $snapBad.IndexAvailable=$true
+    Assert-Equal (Get-CcEditorFailureCode $snapBad) 'DESKTOP_TITLE_AMBIGUOUS' 'Actual collision'
+    $focusMock=@{Sends=0}
+    $attempt = Invoke-CodexDesktopUiSendCore -ExpectedThreadId $tidA -ExpectedTitle 'Synthetic Focus' -PromptText 'synthetic' -MaxReadyChecks 1 -PollDelayMs 0 `
+        -SnapshotProvider { [pscustomobject]@{ThreadId=$tidA;ThreadTitle='Synthetic Focus';ComposerId='ed';LockedByOtherApp=$false;ComposerCount=1;ComposerEnabled=$true;ComposerReadOnly=$false;ComposerTextTrimmed='';SendButtonCount=0;SendButtonEnabled=$false} } `
+        -SetComposerText { throw 'FOCUS_UNAVAILABLE' } -InvokeSendButton { $focusMock.Sends++ }
+    Assert-Equal $attempt.ReasonCode 'DESKTOP_FOCUS_UNAVAILABLE' 'Failed focus before write is not an uncertain send'
+    Assert-Equal $focusMock.Sends 0 'Never send on focus failure'
+
+    # Hidden collapsed/offscreen mirror row is accepted only when index proves uniqueness and titles match verbatim.
+    $mirrorSel = [pscustomobject]@{Title=$label;Selected=$true;RuntimeId='sel-1';Visible=$true;ThreadId='';Conflict=$false}
+    $mirrorHid = [pscustomobject]@{Title=$label;Selected=$false;RuntimeId='hid-1';Visible=$false;ThreadId='';Conflict=$false}
+    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorHid) $label $tidA $mapOk) 'sel-1' 'Visible selected + hidden verbatim mirror allowed with unique live index'
+    $offUnbound = $mirrorSel.PSObject.Copy(); $offUnbound.Visible = $false
+    Assert-Equal (Get-CcUniqueSelectedRow @($offUnbound,$mirrorHid) $label $tidA $mapOk -ForReveal) '' 'ForReveal still rejects unbound offscreen namesake'
+    $boundSel=$mirrorSel.PSObject.Copy();$boundSel.ThreadId=$tidA
+    $boundHid=$mirrorHid.PSObject.Copy();$boundHid.ThreadId=$tidA
+    Assert-Equal (Get-CcUniqueSelectedRow @($boundSel,$boundHid) $label $tidA $mapOk) 'sel-1' 'Explicitly bound mirror accepted'
+    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorHid) $label $tidA) '' 'Hidden mirror row rejected without index'
+    $exactDupIdx = @{$tidA=$label; $tidB=$label}
+    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorHid) $label $tidA $exactDupIdx) '' 'Hidden mirror row rejected when index collides'
+    $mirrorSelTrunc = [pscustomobject]@{Title='Synthetic long title...';Selected=$true;RuntimeId='sel-t';Visible=$true;ThreadId='';Conflict=$false}
+    $mirrorHidTrunc = [pscustomobject]@{Title='Synthetic long title...';Selected=$false;RuntimeId='hid-t';Visible=$false;ThreadId='';Conflict=$false}
+    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSelTrunc,$mirrorHidTrunc) $label $tidA $matchTwo) '' 'Truncated hidden mirror row rejected on prefix collision'
+    $mirrorForeign = $mirrorHid.PSObject.Copy(); $mirrorForeign.ThreadId = $tidB
+    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorForeign) $label $tidA $mapOk) '' 'Hidden mirror row with foreign UUID rejected'
+    $mirrorConflict = $mirrorHid.PSObject.Copy(); $mirrorConflict.Conflict = $true
+    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorConflict) $label $tidA $mapOk) '' 'Hidden mirror row with conflict rejected'
+    $mirrorDiffTitle = $mirrorHid.PSObject.Copy(); $mirrorDiffTitle.Title = 'Synthetic long title...'
+    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorDiffTitle) $label $tidA $mapOk) '' 'Hidden row with different title rejected'
+
+    # Codex-scoped input stamp ignores input in unrelated apps and latches permanently on Codex interaction.
+    Assert-Equal (Resolve-CcScopedInputStamp 100 100 100 100 999 888 @(500)) 100L 'Unchanged tick keeps baseline'
+    Assert-Equal (Resolve-CcScopedInputStamp 100 100 150 100 999 888 @(500)) 100L 'Input in other app keeps baseline'
+    Assert-Equal (Resolve-CcScopedInputStamp 100 100 150 100 500 888 @(500)) 150L 'Foreground Codex input breaks continuity'
+    Assert-Equal (Resolve-CcScopedInputStamp 100 100 150 100 999 500 @(500)) 150L 'Cursor over Codex input breaks continuity'
+    Assert-Equal (Resolve-CcScopedInputStamp 100 150 200 150 999 888 @(500)) 150L 'Scoped input change stays latched'
+    Assert-Equal (Resolve-CcScopedInputStamp 100 100 -1 100 999 888 @(500)) -1L 'Negative raw tick fails closed'
+    $fgM = [CcCodexDesktopUi.Win32].GetMethod('GetForegroundPid')
+    $curM = [CcCodexDesktopUi.Win32].GetMethod('GetCursorWindowPid')
+    Assert-True ($null -ne $fgM -and $fgM.IsStatic -and $fgM.ReturnType -eq [int]) 'Win32 helper exposes static GetForegroundPid'
+    Assert-True ($null -ne $curM -and $curM.IsStatic -and $curM.ReturnType -eq [int]) 'Win32 helper exposes static GetCursorWindowPid'
+
+    # Rollback-time input change reports DESKTOP_INPUT_CHANGED_AFTER_WRITE without wiping draft or sending.
+    $rbMock = @{Writes=0;Clears=0;Sends=0;Poll=0}
+    $rbRes = Invoke-CodexDesktopUiSendCore -ExpectedThreadId $tidA -ExpectedTitle $label -PromptText 'synthetic' -MaxReadyChecks 1 -MaxSendReadyChecks 1 -PollDelayMs 0 `
+        -SnapshotProvider {
+            $rbMock.Poll++
+            $lc = ($rbMock.Poll -lt 4)
+            $txt = if ($rbMock.Writes -gt 0) { 'synthetic' } else { '' }
+            [pscustomobject]@{ThreadId='';UiThreadState='NONE';DeepLinkVerified=$true;IndexAvailable=$true;TitleUniqueInIndex=$true;LaunchContinuous=$lc;SelectionKey='sel-1'
+                ThreadTitle=$label;ComposerId='ed';LockedByOtherApp=$false;ComposerCount=1;ComposerEnabled=$true;ComposerReadOnly=$false
+                ComposerTextTrimmed=$txt;SendThreadId='';SendUiThreadState='NONE';SendButtonCount=1;SendButtonEnabled=$false}
+        } `
+        -SetComposerText { param($t) if ($t) { $rbMock.Writes++ } else { $rbMock.Clears++ } } `
+        -InvokeSendButton { $rbMock.Sends++ }
+    Assert-Equal $rbRes.ReasonCode 'DESKTOP_INPUT_CHANGED_AFTER_WRITE' 'Rollback-time input change uses accurate code'
+    Assert-Equal $rbMock.Writes 1 'Single write before rollback check'
+    Assert-Equal $rbMock.Clears 0 'Do not clear after input change'
+    Assert-Equal $rbMock.Sends 0 'Do not send after input change'
+
+    foreach ($owners in @(@(0,5001),@(5001,0),@(0,0))) {
+        Assert-Equal (Resolve-CcScopedInputStamp 100 100 150 100 $owners[0] $owners[1] @(500)) -1L 'Unknown input ownership blocks'
+    }
+    Assert-Equal (Resolve-CcScopedInputStamp 100 150 200 -1 5001 5002 @(500)) -1L 'Uncertain input remains blocked'
+    Assert-Equal (Resolve-CcScopedInputStamp 100 150 100 100 5001 5002 @(500)) -1L 'Clock wrap cannot restore authorization'
+    Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 18 $now.AddSeconds(15) -MaxAgeSec 120)) 'Changed tick blocked'
+    Assert-True (Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 17 $now.AddSeconds(80) -MaxAgeSec 120) 'Verified launch within extended readiness budget'
+    Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 17 $now.AddSeconds(126) -MaxAgeSec 120)) 'Age limit retained'
+
+    # Exact prompt is still a user draft unless written during this single invocation.
+    $exMock = @{Writes=0;Sends=0}
+    $exOk = Invoke-CodexDesktopUiSendCore -ExpectedThreadId $tidA -ExpectedTitle $label -PromptText 'CONTINUE_EXACT' -MaxReadyChecks 1 -MaxSendReadyChecks 1 -PollDelayMs 0 `
+        -SnapshotProvider { [pscustomobject]@{ThreadId='';UiThreadState='NONE';DeepLinkVerified=$true;IndexAvailable=$true;TitleUniqueInIndex=$true;LaunchContinuous=$true;SelectionKey='sel-1'
+            ThreadTitle=$label;ComposerId='ed';LockedByOtherApp=$false;ComposerCount=1;ComposerEnabled=$true;ComposerReadOnly=$false
+            ComposerTextTrimmed='CONTINUE_EXACT';SendThreadId='';SendUiThreadState='NONE';SendButtonCount=1;SendButtonEnabled=$true} } `
+        -SetComposerText { $exMock.Writes++ } -InvokeSendButton { $exMock.Sends++ }
+    Assert-True (!$exOk.InvokedOk) 'Exact draft is not permission to send'
+    Assert-Equal $exOk.ReasonCode 'DESKTOP_COMPOSER_NOT_EMPTY' 'Draft blocks injection'
+    Assert-Equal $exMock.Writes 0 'No rewrite when exact prompt already present'
+    Assert-Equal $exMock.Sends 0 'Zero sends for matching draft'
+    $exForeign = Invoke-CodexDesktopUiSendCore -ExpectedThreadId $tidA -ExpectedTitle $label -PromptText 'CONTINUE_EXACT' -MaxReadyChecks 1 -MaxSendReadyChecks 1 -PollDelayMs 0 `
+        -SnapshotProvider { [pscustomobject]@{ThreadId='';UiThreadState='NONE';DeepLinkVerified=$true;IndexAvailable=$true;TitleUniqueInIndex=$true;LaunchContinuous=$true;SelectionKey='sel-1'
+            ThreadTitle=$label;ComposerId='ed';LockedByOtherApp=$false;ComposerCount=1;ComposerEnabled=$true;ComposerReadOnly=$false
+            ComposerTextTrimmed='user own draft';SendThreadId='';SendUiThreadState='NONE';SendButtonCount=1;SendButtonEnabled=$true} } `
+        -SetComposerText { $exMock.Writes++ } -InvokeSendButton { $exMock.Sends++ }
+    Assert-Equal $exForeign.ReasonCode 'DESKTOP_COMPOSER_NOT_EMPTY' 'Foreign user draft still rejected'
+    Assert-Equal $exMock.Sends 0 'Never send over foreign user draft'
+
+    # Auto-retry continuation engine verifies rollout before retrying and stops immediately once started.
+    $baseTurn = '33333333-3333-4333-8333-333333333333'
+    $newTurn  = '44444444-4444-4444-8444-444444444444'
+    $restartUtc = [datetime]::new(2026,12,28,4,0,0,[DateTimeKind]::Utc)
+    $fakeTask = [pscustomobject]@{
+        ThreadId=$tidA; RolloutPath='fake.jsonl'; State='FAILED_USAGE_LIMIT'; UnfinishedTurnId=$baseTurn
+        LastStartedTurnId=$baseTurn; LastStartedTsUtc=$restartUtc.AddSeconds(-30)
+        LastEventTurnId=$baseTurn; LastEventTimestampUtc=$restartUtc.AddSeconds(-10); FileLength=100L
+    }
+    $openSt = [pscustomobject]@{
+        ThreadId=$tidA; Originator='Codex Desktop'; RolloutPath='fake.jsonl'; UnfinishedTurnId=$baseTurn
+        State='FAILED_USAGE_LIMIT'; LastStartedTurnId=$baseTurn; LastCompletedTurnId=''
+        LastEventTurnId=$baseTurn; LastEventReason='usage_limit_exceeded'; LastStartedTsUtc=$restartUtc.AddSeconds(-30)
+        LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(-10); LastActivityTsUtc=$restartUtc.AddSeconds(-10); FileLength=100L
+    }
+    $startedSt = [pscustomobject]@{
+        ThreadId=$tidA; Originator='Codex Desktop'; RolloutPath='fake.jsonl'; UnfinishedTurnId=$newTurn
+        State='IN_PROGRESS'; LastStartedTurnId=$newTurn; LastCompletedTurnId=''
+        LastEventTurnId=$newTurn; LastEventReason=''; LastStartedTsUtc=$restartUtc.AddSeconds(5)
+        LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(5); LastActivityTsUtc=$restartUtc.AddSeconds(5); FileLength=250L
+    }
+    $errSt = [pscustomobject]@{
+        ThreadId=$tidA; Originator='Codex Desktop'; RolloutPath='fake.jsonl'; UnfinishedTurnId=$newTurn
+        State='FAILED_USAGE_LIMIT'; LastStartedTurnId=$newTurn; LastCompletedTurnId=''
+        LastEventTurnId=$newTurn; LastEventReason='usage_limit_exceeded'; LastStartedTsUtc=$restartUtc.AddSeconds(5)
+        LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(6); LastActivityTsUtc=$restartUtc.AddSeconds(6); FileLength=260L
+    }
+
+    # Case 1: attempt 1 fails pre-send, attempt 2 succeeds and rollout starts new turn.
+    $c1 = @{Sent=0;Roll=0;Retries=0}
+    $r1 = Invoke-CodexDesktopUiContinueWithRetry -Task $fakeTask -RestartCompletedAtUtc $restartUtc -MaxAttempts 4 -VerifyWaitSec 0 -FinalVerifyWaitSec 0 -UncertainWaitSec 0 -RetryDelayMs 0 -PollIntervalMs 0 `
+        -RolloutStateProvider { $c1.Roll++; if ($c1.Sent -ge 1) { $startedSt } else { $openSt } } `
+        -OnBeforeRetry { $c1.Retries++ } `
+        -AttemptSend { param($a) if ($a -eq 1) { [pscustomobject]@{InvokedOk=$false;RetryBeforeWrite=$true;ReasonCode='DESKTOP_SIDEBAR_UNPROVEN';Detail='temp'} } else { $c1.Sent++; [pscustomobject]@{InvokedOk=$true;ReasonCode='OK';Detail='sent'} } }
+    Assert-True ($r1.InvokedOk -and $r1.Verified) 'Retry succeeds after transient pre-send failure'
+    Assert-Equal $r1.AttemptsUsed 2 'Used 2 attempts on case 1'
+    Assert-Equal $c1.Sent 1 'Sent only once on case 1'
+    Assert-Equal $c1.Retries 1 'OnBeforeRetry invoked before attempt 2'
+
+    # A submission with a delayed receipt must never cause another send.
+    $c2 = @{Sends=0}
+    $r2 = Invoke-CodexDesktopUiContinueWithRetry -Task $fakeTask -RestartCompletedAtUtc $restartUtc -MaxAttempts 4 -VerifyWaitSec 0 -FinalVerifyWaitSec 0 -UncertainWaitSec 0 -RetryDelayMs 0 -PollIntervalMs 0 `
+        -RolloutStateProvider { if ($c2.Sends -ge 2) { $startedSt } else { $openSt } } `
+        -AttemptSend { $c2.Sends++; [pscustomobject]@{InvokedOk=$true;ReasonCode='OK';Detail='sent'} }
+    Assert-True (!$r2.InvokedOk -and !$r2.Verified) 'Unverified means unverified'
+    Assert-Equal $r2.ReasonCode 'DESKTOP_SUBMITTED_UNVERIFIED' 'No misleading OK'
+    Assert-Equal $r2.AttemptsUsed 1 'One submission only'
+    Assert-Equal $c2.Sends 1 'No second send during delayed acknowledgement'
+
+    # Case 3: attempt 1 returns DESKTOP_SEND_UNCERTAIN, rollout actually started -> no duplicate retry.
+    $c3 = @{Calls=0}
+    $r3 = Invoke-CodexDesktopUiContinueWithRetry -Task $fakeTask -RestartCompletedAtUtc $restartUtc -MaxAttempts 4 -VerifyWaitSec 0 -FinalVerifyWaitSec 0 -UncertainWaitSec 0 -RetryDelayMs 0 -PollIntervalMs 0 `
+        -RolloutStateProvider { if ($c3.Calls -ge 1) { $startedSt } else { $openSt } } `
+        -AttemptSend { $c3.Calls++; [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_SEND_UNCERTAIN';Detail='uncertain'} }
+    Assert-True ($r3.InvokedOk -and $r3.Verified) 'Uncertain send verified via rollout without retry'
+    Assert-Equal $r3.AttemptsUsed 1 'Stopped after attempt 1 on uncertain send that succeeded'
+    Assert-Equal $c3.Calls 1 'No duplicate send on case 3'
+
+    # Exhaust the configured limit only on explicit pre-write readiness failures.
+    $c4 = @{Calls=0}
+    $r4 = Invoke-CodexDesktopUiContinueWithRetry -Task $fakeTask -RestartCompletedAtUtc $restartUtc -MaxAttempts 3 -VerifyWaitSec 0 -FinalVerifyWaitSec 0 -UncertainWaitSec 0 -RetryDelayMs 0 -PollIntervalMs 0 `
+        -RolloutStateProvider { $openSt } `
+        -AttemptSend { $c4.Calls++; [pscustomobject]@{InvokedOk=$false;RetryBeforeWrite=$true;ReasonCode='DESKTOP_COMPOSER_NOT_READY';Detail='not ready'} }
+    Assert-True ((!$r4.InvokedOk) -and (!$r4.Verified)) 'Exhausted retries return failure'
+    Assert-Equal $r4.AttemptsUsed 3 'Exhausted exactly MaxAttempts'
+    Assert-Equal $c4.Calls 3 'Attempted exactly 3 times'
+
+    # Case 5: resumed turn ends with error -> stops on attempt 1 without retry loop.
+    $c5 = @{Calls=0}
+    $r5 = Invoke-CodexDesktopUiContinueWithRetry -Task $fakeTask -RestartCompletedAtUtc $restartUtc -MaxAttempts 4 -VerifyWaitSec 0 -FinalVerifyWaitSec 0 -UncertainWaitSec 0 -RetryDelayMs 0 -PollIntervalMs 0 `
+        -RolloutStateProvider { if ($c5.Calls -ge 1) { $errSt } else { $openSt } } `
+        -AttemptSend { $c5.Calls++; [pscustomobject]@{InvokedOk=$true;ReasonCode='OK';Detail='sent'} }
+    Assert-Equal $r5.ReasonCode 'CONTINUATION_RESUMED_ERROR' 'Errored resumed turn aborts retries'
+    Assert-Equal $r5.AttemptsUsed 1 'Stopped on attempt 1 when resumed turn errored'
+    $retryArgs=@{Task=$fakeTask;RestartCompletedAtUtc=$restartUtc;MaxAttempts=5;VerifyWaitSec=0;FinalVerifyWaitSec=0;UncertainWaitSec=0;RetryDelayMs=0;PollIntervalMs=0}
+    foreach($failure in @('exception','nullResult','uncertain','occupied','lostBinding','intervention','missingRead','readError','transient','external','beforeReplay','delayedProof')) {
+        $metrics=@{Calls=0;Reads=0;Clicked=0}
+        $readFake={
+            $metrics.Reads++
+            if($failure -eq 'readError'){throw 'simulated'}
+            if($failure -eq 'missingRead'){return $null}
+            if($failure -eq 'external' -or ($failure -eq 'beforeReplay' -and $metrics.Reads -ge 2) -or ($failure -eq 'delayedProof' -and $metrics.Reads -ge 3)){return $startedSt}
+            return $openSt
+        }
+        $submitFake={
+            $metrics.Calls++
+            switch ($failure) {
+                'exception' { $metrics.Clicked++;throw 'simulated after click' }
+                'nullResult' { $metrics.Clicked++;return $null }
+                'uncertain' { $metrics.Clicked++;$why='DESKTOP_SEND_UNCERTAIN' }
+                'occupied' { $why='DESKTOP_COMPOSER_NOT_EMPTY' }
+                'lostBinding' { $why='DESKTOP_THREAD_UNPROVEN' }
+                'intervention' { $why='DESKTOP_INPUT_CHANGED_AFTER_WRITE' }
+                'delayedProof' { $metrics.Clicked++;return [pscustomobject]@{InvokedOk=$true;ReasonCode='OK'} }
+                default { $why='DESKTOP_UI_UNAVAILABLE' }
+            }
+            return [pscustomobject]@{InvokedOk=$false;ReasonCode=$why;RetryBeforeWrite=$true}
+        }
+        $retryArgs.FinalVerifyWaitSec=if($failure -eq 'delayedProof'){1}else{0}
+        $retryArgs.PollIntervalMs=if($failure -eq 'delayedProof'){10}else{0}
+        $resTest=Invoke-CodexDesktopUiContinueWithRetry @retryArgs -RolloutStateProvider $readFake -AttemptSend $submitFake
+        $expectedCalls=if($failure -in @('missingRead','readError','external')){0}elseif($failure -eq 'transient'){5}else{1}
+        Assert-Equal $metrics.Calls $expectedCalls "Bounded checks $failure"
+        Assert-True ($metrics.Clicked -le 1) "At most one invocation $failure"
+        Assert-Equal $resTest.Verified ($failure -in @('external','beforeReplay','delayedProof')) "Rollout proof required $failure"
+    }
+    $offRow=$mirrorSel.PSObject.Copy(); $offRow.Visible=$false
+    $side=@{PinnedRow='';RevealTried=$false;Changed=$false;CanReveal=$true;Scrolls=0}
+    $reveal={param($key) $side.Scrolls++}
+    Assert-Equal (Resolve-CcSidebarSelection @($offRow) $label $tidA $mapOk $side $reveal) '' 'Scroll does not authorize send'
+    Assert-Equal $side.Scrolls 1 'Exactly one scroll requested'
+    Assert-Equal (Resolve-CcSidebarSelection @($offRow) $label $tidA $mapOk $side $reveal) '' 'Still invisible'
+    Assert-Equal $side.Scrolls 1 'No repeat scroll'
+    Assert-Equal (Resolve-CcSidebarSelection @($mirrorSel) $label $tidA $mapOk $side $reveal) 'sel-1' 'Same visible row verified after scroll'
+    $otherRow=$mirrorSel.PSObject.Copy();$otherRow.RuntimeId='other'
+    Assert-Equal (Resolve-CcSidebarSelection @($otherRow) $label $tidA $mapOk $side $reveal) '' 'Selection replacement blocked'
+    Assert-Equal (Resolve-CcSidebarSelection @($mirrorSel) $label $tidA $mapOk $side $reveal) '' 'No revival of changed selection'
+    $side=@{PinnedRow='';RevealTried=$false;Changed=$false;CanReveal=$true;Scrolls=0}
+    Assert-Equal (Resolve-CcSidebarSelection @($offRow,$mirrorHid) $label $tidA $mapOk $side $reveal) '' 'Hidden namesake prevents reveal'
+    Assert-Equal $side.Scrolls 0 'Ambiguous rows never navigate'
+    # Integrate the outer continuation, durable receipt, inner readiness retry and editor guard.
+    foreach($variant in @('transientThenOk','lateAck','unknownSend','draftSame','userIntervened','noProgress','newTurnAlready','unreadable','changedDuringWait','permanentBlock')) {
+        $ctx=@{Sends=0;Writes=0;Clears=0;Rounds=0;Reads=0;Text='';Outcome=$variant}
+        if ($variant -eq 'draftSame') { $ctx.Text='synthetic' }
+        $orig=$fakeTask.PSObject.Copy()
+        $orig | Add-Member -NotePropertyName CwdLeaf -NotePropertyValue 'test'
+        $readState = {
+            if ($ctx.Outcome -eq 'unreadable') { throw 'test read failure' }
+            if ($ctx.Outcome -eq 'newTurnAlready' -or ($ctx.Outcome -eq 'changedDuringWait' -and $ctx.Rounds)) { return $startedSt }
+            if ($ctx.Sends) {
+                $ctx.Reads++
+                if ($ctx.Outcome -eq 'transientThenOk' -or ($ctx.Outcome -eq 'lateAck' -and $ctx.Reads -gt 1)) { return $startedSt }
+            }
+            return $openSt
+        }
+        $fakeUI = {
+            $ctx.Rounds++
+            $later = $ctx.Outcome -eq 'permanentBlock' -or ($ctx.Outcome -in @('transientThenOk','changedDuringWait') -and $ctx.Rounds -eq 1)
+            Invoke-CodexDesktopUiSendCore -ExpectedThreadId $tidA -ExpectedTitle 'Fixture' -PromptText 'synthetic' -MaxReadyChecks 1 -MaxSendReadyChecks 1 -PollDelayMs 0 `
+                -SnapshotProvider {
+                    if ($later) {return $null}
+                    [pscustomobject]@{ThreadId=$tidA;ThreadTitle='Fixture';ComposerId='box';ComposerCount=1;ComposerEnabled=$true;ComposerReadOnly=$false
+                        InputChanged=($ctx.Outcome -eq 'userIntervened' -and $ctx.Writes -gt 0); LockedByOtherApp=$false;ComposerTextTrimmed=$ctx.Text
+                        SendButtonCount=1;SendButtonEnabled=$true;SendThreadId=$tidA}
+                } -SetComposerText {param($value) if($value){$ctx.Writes++}else{$ctx.Clears++};$ctx.Text=$value} `
+                -InvokeSendButton { $ctx.Sends++; if ($ctx.Outcome -eq 'unknownSend'){throw 'unknown delivery'} }
+        }
+        $execUI = {
+            $wait=if ($ctx.Outcome -eq 'lateAck') {1} else {0}
+            Invoke-CodexDesktopUiContinueWithRetry -Task $orig -RestartCompletedAtUtc $restartUtc -RolloutStateProvider $readState -AttemptSend $fakeUI `
+                -MaxAttempts 20 -VerifyWaitSec 0 -FinalVerifyWaitSec $wait -UncertainWaitSec 0 -RetryDelayMs 0 -PollIntervalMs 10
+        }
+        $integration=@{PreRestartTasks=@($orig);RestartCompletedAtUtc=$restartUtc;ResumeTasks=$true;ReceiptRoot=(Join-Path $tempRoot ('integrate_'+$variant))
+            RolloutStateProvider=$readState;ResumeExecutor=$execUI;ContinuationPrompt='synthetic'}
+        $one=Invoke-CodexTaskContinuationCore @integration
+        $wantSend=[int]($variant -in @('transientThenOk','lateAck','unknownSend','noProgress'))
+        Assert-Equal $ctx.Sends $wantSend "End-to-end number of sends: $variant"
+        Assert-Equal $ctx.Clears 0 "No foreign cleanup: $variant"
+        Assert-Equal $one.SessionContinuationVerified ($variant -in @('transientThenOk','lateAck','newTurnAlready','changedDuringWait')) "Proof: $variant"
+        if ($variant -eq 'permanentBlock') {Assert-Equal $ctx.Rounds 5 'Readiness capped at five'}
+        if ($variant -eq 'userIntervened') {Assert-Equal $one.ReasonCode 'DESKTOP_INPUT_CHANGED_AFTER_WRITE' 'UUID mode detects input change'}
+        if ($variant -eq 'draftSame') {Assert-Equal $ctx.Writes 0 'Never adopt matching drafts'}
+        $two=Invoke-CodexTaskContinuationCore @integration
+        Assert-Equal $ctx.Sends $wantSend "No repeated send on reentry: $variant"
+        if ($variant -in @('unknownSend','noProgress')) { Assert-Equal $two.ReasonCode 'CONTINUATION_ALREADY_RESERVED' 'Uncertain receipt retained' }
+    }
+    $changedPath=$startedSt.PSObject.Copy()
+    $changedPath.RolloutPath='unrelated.jsonl'
+    Assert-True (!(Test-RolloutShowsNewResumedTurn $fakeTask $changedPath $restartUtc).Verified) 'Another file cannot prove this attempt'
+    $changedPath=$startedSt.PSObject.Copy()
+    $changedPath.Originator='Other'
+    Assert-True (!(Test-RolloutShowsNewResumedTurn $fakeTask $changedPath $restartUtc).Verified) 'Another client cannot prove this attempt'
 
     Write-Output "ALL $($script:PassedAssertions) STAGE-3 TASK CONTINUATION OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CODEX SESSIONS TOUCHED)."
     exit 0

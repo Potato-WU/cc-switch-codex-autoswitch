@@ -6,7 +6,7 @@
 # Strict fail-closed boundaries:
 # - Never invokes card switching, never clicks edit/save, never restarts Codex, never deploys.
 # - Never reads or outputs auth.json, tokens, credentials, or raw account emails in output.
-# - Never guesses by short suffix/prefix (_a1, _c3, etc.) or row index.
+# - Never guesses by short suffix/prefix (_a1, _b2, etc.) or row index.
 # - Fails closed on missing, duplicate, ambiguous/masked binding, stale/invalid UIA reference,
 #   wrong window/page, or state change between double read-only snapshots.
 # - Pass -LoadFunctionsOnly for pure offline synthetic unit tests.
@@ -182,7 +182,8 @@ function Assert-CodexCardPage {
 function Resolve-TopEligibleCandidate {
     param(
         [AllowEmptyCollection()][object[]]$Candidates = @(),
-        [Parameter(Mandatory = $true)][string]$ActiveAccountNorm
+        [Parameter(Mandatory = $true)][string]$ActiveAccountNorm,
+        [ValidateRange(1,100)][int]$MinimumRemaining = 10
     )
 
     if ($null -eq $Candidates -or $Candidates.Count -eq 0) {
@@ -220,8 +221,8 @@ function Resolve-TopEligibleCandidate {
         if (-not [int]::TryParse([string]$remProp.Value, [ref]$remVal)) {
             throw 'INVALID_CANDIDATE:Candidate Remaining is not a valid integer.'
         }
-        if ($remVal -lt 10 -or $remVal -gt 100) {
-            throw "INVALID_CANDIDATE:Candidate Remaining ($remVal) is outside eligible 10..100 range."
+        if ($remVal -lt 0 -or $remVal -gt 100) {
+            throw 'INVALID_CANDIDATE:Candidate quota must be in the range 0..100.'
         }
 
         $minVal = 0
@@ -229,6 +230,7 @@ function Resolve-TopEligibleCandidate {
             throw 'INVALID_CANDIDATE:Candidate Minutes is not a valid non-negative integer.'
         }
 
+        if ($remVal -lt $MinimumRemaining) { continue }
         $rstVal = if ($null -ne $rstProp -and $null -ne $rstProp.Value) { [string]$rstProp.Value } else { '' }
         $seq++
 
@@ -241,6 +243,7 @@ function Resolve-TopEligibleCandidate {
         })
     }
 
+    if (!$validated.Count) { throw 'NO_ELIGIBLE_CANDIDATE:All fresh results are below the configured minimum.' }
     $sorted = @($validated.ToArray() | Sort-Object -Property @(
         @{ Expression = 'Minutes'; Descending = $false },
         @{ Expression = 'Remaining'; Descending = $true },
@@ -449,7 +452,9 @@ function Invoke-ReadOnlyCandidateCardMapping {
         [AllowEmptyCollection()][object[]]$Candidates = @(),
         [Parameter(Mandatory = $true)][scriptblock]$SnapshotProvider,
         [AllowNull()]$ExpectedPreRefreshActive = $null,
-        [switch]$RequireTargetVisible
+        [switch]$RequireTargetVisible,
+        [ValidateRange(1,100)][int]$MinimumRemaining = 10,
+        [switch]$FromRefresh
     )
 
     $activeCardNameForErr = ''
@@ -476,8 +481,8 @@ function Invoke-ReadOnlyCandidateCardMapping {
             }
         }
 
-        # Reuse existing candidate detection rules (Minutes asc, Remaining desc, 10..100, unique full emails)
-        $topCand = Resolve-TopEligibleCandidate -Candidates $Candidates -ActiveAccountNorm $snap1.ActiveCard.BoundAccountNorm
+        # Validate the raw observations before filtering. A low reading is not a missing reading.
+        $topCand = Resolve-TopEligibleCandidate -Candidates $Candidates -ActiveAccountNorm $snap1.ActiveCard.BoundAccountNorm -MinimumRemaining $MinimumRemaining
 
         if (-not $snap1.BoundByAccount.ContainsKey($topCand.NormalizedAccount)) {
             throw 'TARGET_CARD_NOT_FOUND:Top eligible candidate full account has no matching bound card on Codex page (short-prefix guessing is forbidden).'
@@ -599,8 +604,49 @@ function Invoke-ReadOnlyCandidateCardMapping {
                 $detail = $msg.Substring($colonIdx + 1)
             }
         }
-        return New-MapFailureResult -ReasonCode $code -Detail $detail -ActiveCardName $activeCardNameForErr
+        $failure = New-MapFailureResult -ReasonCode $code -Detail $detail -ActiveCardName $activeCardNameForErr
+        if ($FromRefresh -and $code -ceq 'NO_ELIGIBLE_CANDIDATE') {
+            $failure | Add-Member -NotePropertyName EmptyRefresh -NotePropertyValue (@($Candidates).Count -eq 0)
+        }
+        return $failure
     }
+}
+
+function Assert-CcRestoreIdentity([object[]]$Windows,[long]$OriginalHwnd,[int]$OriginalPid) {
+    if ($OriginalHwnd -eq 0 -or $OriginalPid -le 0 -or $Windows.Count -ne 1 -or
+        $Windows[0].Hwnd -ne $OriginalHwnd -or $Windows[0].ProcessId -ne $OriginalPid -or
+        $Windows[0].ClassName -cne 'Tauri Window' -or $Windows[0].Title -cne 'CC Switch') {
+        throw 'WINDOW_ERROR:Window identity changed during restore.'
+    }
+}
+
+function Wait-CcStableCardSnapshot {
+    param([scriptblock]$ReadSnapshot,$Expected=$null,[int]$Attempts=24,[int]$DelayMs=250)
+    $previous=$null
+    $observed=$Expected
+    for ($index=0; $index -lt $Attempts; $index++) {
+        if ($index -gt 0 -and $DelayMs -gt 0) { Start-Sleep -Milliseconds $DelayMs }
+        try {
+            $next = Test-BoundCardSnapshotIntegrity -Snapshot (& $ReadSnapshot)
+        } catch {
+            $message = $_.Exception.Message
+            if ($message -like 'PAGE_ERROR:An edit*') { throw }
+            if ($message -notlike 'PAGE_ERROR:*' -and !(Test-IsStaleUiaException $_.Exception)) { throw }
+            $previous=$null
+            continue
+        }
+        if ($null -ne $observed -and ($next.WindowHwnd -ne $observed.WindowHwnd -or
+            $next.WindowProcessId -ne $observed.WindowProcessId -or
+            $next.ActiveCard.CardName -cne $observed.ActiveCard.CardName -or
+            $next.ActiveCard.BoundAccountNorm -cne $observed.ActiveCard.BoundAccountNorm)) {
+            throw 'UI_STATE_CHANGED_DURING_REFRESH:Window or binding changed while settling.'
+        }
+        if ($null -eq $observed) { $observed=$next }
+        if ($null -ne $previous -and $previous.Cards.Count -eq $next.Cards.Count -and
+            $previous.ActiveCard.RowRuntimeId -ceq $next.ActiveCard.RowRuntimeId) { return $next }
+        $previous=$next
+    }
+    throw 'PAGE_ERROR:Stable Codex page was not observed.'
 }
 
 if ($LoadFunctionsOnly) {
@@ -713,16 +759,19 @@ function Get-LiveCcSwitchTauriWindow {
         if ($RestoreWindowIfMinimized) {
             $tauri = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
             if ($tauri.Count -eq 1 -and $tauri[0].Hwnd -ne 0 -and ((-not [bool]$tauri[0].IsVisible) -or [bool]$tauri[0].IsIconic)) {
-                [void][CcSwitchMapReadOnly.Win32Enum]::RestoreWindow([long]$tauri[0].Hwnd)
+                $originalHwnd = [long]$tauri[0].Hwnd
+                [void][CcSwitchMapReadOnly.Win32Enum]::RestoreWindow($originalHwnd)
                 $deadline = [datetime]::UtcNow.AddMilliseconds(2500)
                 do {
                     Start-Sleep -Milliseconds 200
                     $topWins = [CcSwitchMapReadOnly.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
                     $tauri = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
-                    if ($tauri.Count -eq 1 -and [bool]$tauri[0].IsVisible -and (-not [bool]$tauri[0].IsIconic)) { break }
+                    Assert-CcRestoreIdentity $tauri $originalHwnd $pids[0]
+                    if ($tauri[0].IsVisible -and !$tauri[0].IsIconic) { break }
                 } while ([datetime]::UtcNow -lt $deadline)
-                Start-Sleep -Milliseconds 600
                 $topWins = [CcSwitchMapReadOnly.Win32Enum]::GetTopWindowsForPid($pids[0]).ToArray()
+                $final = @($topWins | Where-Object { $_.ClassName -ceq 'Tauri Window' -and $_.Title -ceq 'CC Switch' })
+                Assert-CcRestoreIdentity $final $originalHwnd $pids[0]
             }
         }
     }
@@ -918,7 +967,7 @@ if ($RunCandidateRefresh) {
 
     # Snapshot 0: capture current active card & bound account on Codex page before refresh
     try {
-        $snap0 = Test-BoundCardSnapshotIntegrity -Snapshot (Get-LiveCodexCardSnapshotReadOnly)
+        $snap0 = Wait-CcStableCardSnapshot -ReadSnapshot { Get-LiveCodexCardSnapshotReadOnly }
         $expectedPreRefreshActive = $snap0.ActiveCard
     } catch {
         $errRes = New-MapFailureResult -ReasonCode 'PRE_REFRESH_SNAPSHOT_FAILED' -Detail $_.Exception.Message
@@ -932,7 +981,13 @@ if ($RunCandidateRefresh) {
             Exclude = $expectedPreRefreshActive.BoundAccountNorm
             AsMappingInput = $true
         }
-        if ($RestoreWindowIfMinimized) { $candParams['RestoreWindowIfMinimized'] = $true }
+    # The in-tree refresh implementation supports binding to the pre-refresh HWND and PID.
+    if ([string]::Equals([IO.Path]::GetFullPath($CandidateScriptPath),
+        (Join-Path $PSScriptRoot 'cc-candidate-refresh-windowfix.readonly.ps1'),[StringComparison]::OrdinalIgnoreCase)) {
+        $candParams['ExpectedHwnd'] = $snap0.WindowHwnd
+        $candParams['ExpectedProcessId'] = $snap0.WindowProcessId
+    }
+    if ($RestoreWindowIfMinimized) { $candParams['RestoreWindowIfMinimized'] = $true }
         $effectiveCandidates = @(& $CandidateScriptPath @candParams)
     } catch {
         $errRes = New-MapFailureResult -ReasonCode 'CANDIDATE_REFRESH_FAILED' -Detail $_.Exception.Message -ActiveCardName $expectedPreRefreshActive.CardName
@@ -943,6 +998,7 @@ if ($RunCandidateRefresh) {
     # Return from Authorization Center to Codex card page via unique Codex nav button ONLY (never switch/edit/save)
     try {
         $win = Get-LiveCcSwitchTauriWindow
+        if ($win.Hwnd -ne $snap0.WindowHwnd -or $win.ProcessId -ne $snap0.WindowProcessId) { throw 'WINDOW_CHANGED' }
         $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$win.Hwnd)
         $codexBtns = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
             $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.Name -ceq 'Codex'
@@ -951,21 +1007,7 @@ if ($RunCandidateRefresh) {
             throw "Cannot uniquely locate Codex navigation button after refresh (count=$($codexBtns.Count))."
         }
         $codexBtns[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-        $pageReady = $false
-        for ($i = 0; $i -lt 25; $i++) {
-            Start-Sleep -Milliseconds 200
-            try {
-                $probeSnap = Get-LiveCodexCardSnapshotReadOnly
-                Assert-CodexCardPage -PageMarkers $probeSnap.PageMarkers
-                $pageReady = $true
-                break
-            } catch {
-                continue
-            }
-        }
-        if (-not $pageReady) {
-            throw 'Timed out waiting to return to Codex card list page after candidate refresh.'
-        }
+        [void](Wait-CcStableCardSnapshot -ReadSnapshot { Get-LiveCodexCardSnapshotReadOnly } -Expected $snap0)
     } catch {
         $errRes = New-MapFailureResult -ReasonCode 'RETURN_TO_CODEX_PAGE_FAILED' -Detail $_.Exception.Message -ActiveCardName $expectedPreRefreshActive.CardName
         $errRes
@@ -978,13 +1020,13 @@ $liveProvider = {
     return Get-LiveCodexCardSnapshotReadOnly
 }
 
-$effectiveCandidates = @($effectiveCandidates | Where-Object { [int]$_.Remaining -ge $MinimumRemaining })
 $result = Invoke-ReadOnlyCandidateCardMapping `
     -Candidates $effectiveCandidates `
     -SnapshotProvider $liveProvider `
     -ExpectedPreRefreshActive $expectedPreRefreshActive `
-    -RequireTargetVisible:$RequireTargetVisible
-
+    -RequireTargetVisible:$RequireTargetVisible `
+    -MinimumRemaining $MinimumRemaining `
+    -FromRefresh:$RunCandidateRefresh
 $result
 if ($result.Status -ne 'MAPPED') {
     exit 1

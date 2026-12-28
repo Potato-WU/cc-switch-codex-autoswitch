@@ -63,6 +63,7 @@ Write-Output ("  Threshold      : {0} {1}% (5h window only)" -f $opSym, $cfg.Quo
 Write-Output ("  UsageLimitGate : {0}" -f $cfg.TriggerOnUsageLimitError)
 Write-Output ("  Continuation   : {0}" -f $cfg.ContinuationMode)
 Write-Output ("  IncludeAborted : {0}" -f $cfg.IncludeAbortedTasks)
+Write-Output ("  RestoreWindow  : {0}" -f $cfg.RestoreWindowIfMinimized)
 Write-Output ("  Cooldown       : {0}s" -f $cfg.WatcherCooldownSeconds)
 Write-Output ("  ScheduleIntv   : {0} min" -f $cfg.ScheduleIntervalMinutes)
 Write-Output ("  MaxLogBytes    : {0} bytes" -f $cfg.MaxLogBytes)

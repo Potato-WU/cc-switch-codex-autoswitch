@@ -203,5 +203,12 @@ foreach ($key in $expect.Keys) {
     $drift[$key] = 'changed'
     Assert-Throws { Assert-CcFinalBinding $expect $drift } 'SWITCH_IDENTITY_CHANGED' "Drift: $key"
 }
+$probeWin=New-WinMock -Hwnd 123 -ProcessId 4
+Assert-CcProbeWindow $probeWin 123 4
+Assert-Throws { Assert-CcProbeWindow $probeWin 124 4 } 'SWITCH_IDENTITY_CHANGED' 'Window replaced before restore'
+Assert-Throws { Assert-CcProbeWindow $probeWin 123 5 } 'SWITCH_IDENTITY_CHANGED' 'Owner changed after restore'
+Assert-Throws { Assert-CcProbeWindow (New-WinMock -Hwnd 123 -ProcessId 4 -Title 'Other') 123 4 } 'SWITCH_IDENTITY_CHANGED' 'Caption drift'
+Assert-Throws { Assert-CcProbeWindow $null 123 4 } 'SWITCH_IDENTITY_CHANGED' 'Window lost'
+
 "ALL $($script:Passed) WINDOW-FIX PROBE OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CC SWITCH TOUCHED)."
 exit 0

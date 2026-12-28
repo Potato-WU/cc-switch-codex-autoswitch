@@ -33,17 +33,17 @@
 - **统一入口门闸**：实时与定时共享跨进程互斥锁 `Global\CcSwitch_C_<SID>_Pipeline`、冷却文件 `.latch.json.guard` 及持久锁存文件 `cc-codex-auto-switch.latch.json`。
 
 ### Layer 2：候选刷新与双快照卡片映射
-- **窗口与页签守卫**：`Select-UniqueCcSwitchTauriWindow` 仅接受同一 `cc-switch` 进程下唯一可见、非最小化的 `Tauri Window / CC Switch`；当传入 `-RestoreWindowIfMinimized` 时，主控与全部三个子脚本均会在唯一 PID 且唯一 `Tauri Window` 句柄前提下自动调用 `SW_SHOW`（托盘隐藏）+ `SW_RESTORE`（最小化）并等待 WebView2 UIA 就绪后再通过守卫。`Assert-CodexCardPage` 验证 `Codex` 导航页签激活态（`bg-selected`/`text-title`）且无编辑弹窗打开。
-- **保守候选刷新**：仅操作授权中心 `ChatGPT` 分组，必须观测到刷新状态 `busy -> ready` 且无失败标记；缓存值绝不当作新查询。剔除当前账号、异常/歧义项、以及低于联动下限（`TARGET_QUOTA_LOW`）的候选。
+- **窗口与页签守卫**：`Select-UniqueCcSwitchTauriWindow` 仅接受同一 `cc-switch` 进程下唯一可见、非最小化的 `Tauri Window / CC Switch`；当传入 `-RestoreWindowIfMinimized` 时，主控与全部三个子脚本均会在唯一 PID 且唯一 `Tauri Window` 句柄前提下自动调用 `SW_SHOW`（托盘隐藏）+ `SW_RESTORE`（最小化），持续核对原 HWND/PID，并通过 `Wait-CcCardPageReady` / `Wait-CcStableCardSnapshot` 轮询等待 WebView2 UIA 就绪后再通过守卫。`Assert-CodexCardPage` 验证 `Codex` 导航页签激活态（`bg-selected`/`text-title`）且无编辑弹窗打开。
+- **保守候选刷新**：仅操作授权中心 `ChatGPT` 分组，必须观测到刷新状态 `busy -> ready` 且无失败标记；缓存值绝不当作新查询。刷新返回 `0–100` 有效读数，由映射阶段按总控传入的最低剩余阈值动态筛选（剔除当前账号、异常/歧义项与不满足门槛的候选）；已有低值读数不触发空池重刷，真正空池仅限复核后一次额外刷新。
 - **排序规则**：先按 5 小时重置剩余分钟数升序（更早重置先用），未显示重置时间排后；重置时间相同则按剩余额度降序。
 - **双快照映射**：返回 Codex 页后执行 Snapshot 1 与 Snapshot 2 两次独立采样，按规范化完整账号（去除空白、小写比较）精确匹配唯一卡片，并保留全角 `（T1）` / 半角 `(T1)` 原始字面；无匹配、重复、脱敏省略号或快照间漂移均 fail-closed 中止。
 
 ### Layer 3：全身份绑定切卡与定向安全重启
-- **切前复核与写前锁存**：Snapshot 3 复核窗口 HWND/PID、在用卡与目标卡名、账号 SHA-256 前缀及 UIA `RuntimeId`；随后先落盘 `IN_PROGRESS` 持久锁存，再向 `cc-codex-card-switch-windowfix.probe.ps1` 传入 `-ExpectedBinding` 执行**单次 `Invoke`**（严禁自动重试）。
+- **切前复核与写前锁存**：Snapshot 3 通过 `Ensure-OnCodexCardPage -ReadOnlyNoNavigate` 复核窗口 HWND/PID、在用卡与目标卡名、账号 SHA-256 前缀及 UIA `RuntimeId`；随后先落盘 `IN_PROGRESS` 持久锁存，再向 `cc-codex-card-switch-windowfix.probe.ps1` 传入 `-ExpectedBinding` 执行**单次 `Invoke`**（严禁自动重试）。
 - **切后复验**：只读重新采样确认目标卡唯一在用且原卡已失活；任何失败或未知状态立即升级为 `LOCKED` 锁存并中止，**绝不重启 Codex**。
 - **定向进程树重启**：
   - 严格隔离并保护 VS Code `codex.exe`、Skydive 进程树、`codex-windows-sandbox-service.exe` 与 Chrome 原生宿主。
-  - 首先调用 `CloseMainWindow()` 等待 3 秒优雅退出。
+  - 重启前调用 `Wait-CcTrustedDesktopTree` 对刚出现且可验证的外部子进程进行短暂收敛等待，随后调用 `CloseMainWindow()` 等待 3 秒优雅退出。
   - 若 Electron 壳进程未在 5 秒内自行退出，仅对关闭前已预固定句柄且逐项通过身份校验的成员执行终止：要求 `InstallLocation\app\`（或辅运行时子进程 `OpenAI.CodexPrimaryRuntime*`）、`SessionId`、精确 CIM 创建时间戳（微秒/毫秒截断比对，无 `±2s` 容差）、非保护 PID 且非当前脚本 PID；`System32\conhost.exe` 子进程仅校验身份并被动等待其随宿主自动回收，绝不主动 `Kill`。
   - 退出确认后，通过官方 AppX 入口 `chatgpt-desktop.exe --single-argument codex://threads/<ThreadId>` 单实例拉起，并验证新根 PID、可见 `Chrome_WidgetWin_1` 与子进程 `app-server` 就绪。
 
@@ -52,21 +52,21 @@
 - **防重复回执**：在 `.cc-turn-receipts\` 按 `ThreadId + TurnId` 记录已发送/已验证回执，防止重复触发造成多次续接。
 - **桌面端原生续接（`DesktopUiResume`）**：
   1. 向 `Chrome_RenderWidgetHostHWND` 发送 `WM_GETOBJECT`（`0x003D` / `OBJID_CLIENT=-4`）唤醒 DOM UIA 节点树。
-  2. 双层会话绑定：Tier-1 优先从编辑框与发送按钮各自的 UIA 祖先链解析精确线程 UUID（冲突必拒）；Tier-2 在当前 Desktop 未暴露 UUID（状态为 `NONE`）时，要求**新根进程命令行匹配 `codex://threads/<ThreadId>` + 工具栏标题匹配 + `session_index.jsonl` 同名/截断碰撞唯一性校验通过**。
-  3. 聚焦与草稿保护：归一化 `\r\n` 处理空 `ProseMirror-trailingBreak`（`"\n"`）；发现非空草稿立即返回 `DESKTOP_COMPOSER_NOT_EMPTY` 中止；调用 `SetFocus()` 后再次复核输入框为空，再填入并发送 `继续完成任务`。
-  4. 闭环验证：持续轮询原 rollout 直到观测到全新 `task_started` / `task_complete` 且 `NewTurnId != OldTurnId`，才写入回执并清除锁存，返回 `SWITCH_RESTART_AND_CONTINUATION_VERIFIED`。
+  2. 双层会话绑定与侧栏镜像处理：Tier-1 优先从编辑框与发送按钮各自的 UIA 祖先链解析精确线程 UUID（冲突必拒）；Tier-2 在当前 Desktop 未暴露 UUID（状态为 `NONE`）时，要求**新根进程命令行匹配 `codex://threads/<ThreadId>` + 工具栏标题匹配 + `session_index.jsonl` 同名/截断碰撞唯一性校验通过**。`Resolve-CcSidebarSelection` 仅对唯一可证明的目标尝试一次 `ScrollIntoView`；`Get-CcUniqueSelectedRow` 在 `-ForReveal`（双节点离屏）下仍要求双节点 UUID 匹配，在可见选中行旁允许经实时索引唯一校验的不可见未选中隐藏 DOM 镜像。
+  3. 聚焦、输入归属与草稿保护：归一化 `\r\n` 处理空 `ProseMirror-trailingBreak`（`"\n"`）；发现任意非空草稿（含与提示词完全相同的文本）立即返回 `DESKTOP_COMPOSER_NOT_EMPTY` 中止。启动时以实时 Win32 `GetForegroundPid()` / `GetCursorWindowPid()` 初始化采样基准，结合 `Resolve-CcScopedInputStamp` 在输入归属未知或目标窗口发生交互时中止。
+  4. 最多一次提交与闭环验证：界面尚未就绪时最多尝试 5 轮（每轮重核原轮次），且仅重试明确标记“尚未写入”的瞬态故障；调用已返回/异常/结果不确定时仅观察回执，绝不盲目重发。持续轮询原 rollout 直到观测到全新 `task_started` / `task_complete` 且 `NewTurnId != OldTurnId`，才写入回执并清除锁存，返回 `SWITCH_RESTART_AND_CONTINUATION_VERIFIED`。
 
-## 3. 离线测试覆盖矩阵（共 662 项断言）
+## 3. 离线测试覆盖矩阵（共 1,112 项断言）
 
 所有测试仅使用临时目录、内存对象与纯虚构 `.invalid` 数据，可通过 `.\run-tests.ps1` 一键复现：
 
 | 测试套件 | 断言数 | 主要覆盖内容 |
 | --- | ---: | --- |
 | `cc-codex-scheme-c.offline.tests.ps1` | 98 | 配置严格校验与原子写、3 线程并发日志轮转与邮箱脱敏、UTF-8 跨块/截断/重写偏移校验、`TriggerEventKey` 监听器→主控契约、双信号与周额度忽略、去重/冷却/锁存/互斥、预检失败短退避与 `USAGE_LIMIT_EXCEEDED` 升级、临时目录真实 `FileSystemWatcher`、任务名与 `Principal.UserId` 归属回归 |
-| `cc-codex-auto-switch-and-restart.offline.tests.ps1` | 241 | 额度门闸、`-ForceCheck`、联动候选下限、Dry-Run 默认保护、Snapshot 3 漂移拦截、切卡失败锁存与不重启、精确 CIM 时间戳与 `CodexPrimaryRuntime`/`conhost.exe` 身份隔离、事件源绑定与 `IN_PROGRESS -> FAILED_USAGE_LIMIT` 同轮次演进、0 任务 `QT.` 安全切号重启、动态模块加载隔离、`MultiTaskPolicy` (`Block` / `ResumeLatest`) |
-| `cc-codex-task-continuation.offline.tests.ps1` | 191 | 64 MiB 尾扫与有界字节读、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、防重回执、双层 UIA/深链 UUID 校验、`session_index.jsonl` 同名与截断标题碰撞拦截、反引号/双省略号工具栏标题兼容、ProseMirror `\r\n` 与聚焦后草稿竞争保护、零隐私泄漏 |
-| `cc-codex-candidate-card-map.readonly.offline.tests.ps1` | 67 | 唯一匹配、全/半角原字面保留、拒绝短后缀猜测、重复与脱敏绑定拒绝、跨快照漂移检测、零邮箱泄漏 |
-| `cc-codex-card-switch-windowfix.probe.offline.tests.ps1` | 65 | Tauri 窗口唯一筛选（0/多窗/IPC 辅助窗/最小化/隐藏/错误页签）与 Codex 卡页状态校验 |
+| `cc-codex-auto-switch-and-restart.offline.tests.ps1` | 328 | 额度门闸、`-ForceCheck`、联动候选下限、Dry-Run 默认保护、Snapshot 3 无导航复核与漂移拦截、切卡失败锁存与不重启、重启前外部子进程短等待、精确 CIM 时间戳与 `CodexPrimaryRuntime`/`conhost.exe` 身份隔离、事件源绑定与同轮次演进、0 任务安全切号重启、动态模块加载隔离、`MultiTaskPolicy` (`Block` / `ResumeLatest`) |
+| `cc-codex-task-continuation.offline.tests.ps1` | 461 | 64 MiB 尾扫与有界字节读、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、最多一次提交与防重回执、双层 UIA/深链 UUID 校验、`ScrollIntoView` 揭示与可见选中行隐藏 DOM 镜像判定、`session_index.jsonl` 同名与截断标题碰撞拦截、反引号/双省略号工具栏标题兼容、ProseMirror `\r\n` 与相同草稿拒绝、`Resolve-CcScopedInputStamp` 初始采样与归属保护、零隐私泄漏 |
+| `cc-codex-candidate-card-map.readonly.offline.tests.ps1` | 152 | 唯一匹配、全/半角原字面保留、拒绝短后缀猜测、重复与脱敏绑定拒绝、跨快照漂移检测、`0–100` 有效读数阈值联动筛选、空池单次重试、托盘恢复 HWND/PID 身份守卫与 WebView2 稳定采样、零邮箱泄漏 |
+| `cc-codex-card-switch-windowfix.probe.offline.tests.ps1` | 73 | Tauri 窗口唯一筛选（0/多窗/IPC 辅助窗/最小化/隐藏/错误页签）、恢复窗口持续 HWND/PID 校验与 Codex 卡页状态守卫 |
 
 ## 4. 已知限制与升级注意事项
 
