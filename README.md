@@ -69,8 +69,8 @@ cc-switch-codex-autoswitch/
 │   └── cc-codex-card-switch-windowfix.probe.ps1    # 身份绑定单次 Invoke 切卡探针
 └── tests/
     ├── cc-codex-scheme-c.offline.tests.ps1              # 98 项断言（含事件源键契约、FSW、并发轮转与失败升级）
-    ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 398 项断言（含第二来源路径恢复、PID 复用防误判、切前复查与细分页面错误码）
-    ├── cc-codex-task-continuation.offline.tests.ps1     # 525 项断言（含交互式 CLI 对话框唤醒、最多一次提交、侧栏滚动与隐藏镜像、64 MiB 尾扫）
+    ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 407 项断言（含第二来源路径恢复、PID 复用防误判、同线程 CLI 冲突检测、ExecResume 超时不锁存与细分页面错误码）
+    ├── cc-codex-task-continuation.offline.tests.ps1     # 540 项断言（含交互式 CLI 标题锁定/PID 置前、`CLI_DIALOG_*` 透传、最多一次提交、侧栏滚动与隐藏镜像、64 MiB 尾扫）
     ├── cc-codex-candidate-card-map.readonly.offline.tests.ps1 # 152 项断言（含窗口身份复核、0-100 阈值筛选与空池单次重试）
     └── cc-codex-card-switch-windowfix.probe.offline.tests.ps1 # 73 项断言（含 HWND/PID 恢复校验与 Codex 卡页守卫）
 ```
@@ -105,7 +105,7 @@ cd cc-switch-codex-autoswitch
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
 ```
 
-预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**1,246 项断言**）。
+预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**1,270 项断言**）。
 
 ### 3. 初始化配置并创建桌面快捷方式
 

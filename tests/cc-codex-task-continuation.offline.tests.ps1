@@ -1201,6 +1201,7 @@ try {
     Assert-Equal $wtSpec.LauncherKind 'WindowsTerminal' 'Prefers wt.exe when available and safe'
     Assert-Equal $wtSpec.WindowTitle 'Codex CLI - 019a0000' 'Stable ASCII CLI window title'
     Assert-True ($wtSpec.Arguments.Contains('-w new -d ') -and $wtSpec.Arguments.Contains('resume -C ') -and $wtSpec.Arguments.Contains($cliTid)) 'wt args include resume -C and exact thread id'
+    Assert-True ($wtSpec.Arguments.Contains('--suppressApplicationTitle')) 'wt args lock window title with --suppressApplicationTitle'
     Assert-True (-not $wtSpec.Arguments.Contains('dangerously-bypass')) 'Never uses bypass flag'
 
     $fbNoWt = Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\Program Files\Codex\codex.exe' -Task $cliTask -PromptText $cliPrompt -WindowsTerminalExe ''
@@ -1253,6 +1254,63 @@ try {
     Assert-True ((-not $cliTimeout.InvokedOk) -and $cliTimeout.ReasonCode -ceq 'CLI_DIALOG_START_UNVERIFIED') 'CLI start timeout reported cleanly'
 
     Assert-True ((Get-Command Invoke-LiveCodexResumeExecutor).Parameters.ContainsKey('HeadlessExecOnly')) 'Invoke-LiveCodexResumeExecutor keeps HeadlessExecOnly fallback switch'
+
+    # CLI_DIALOG_* reason codes must pass through Invoke-CodexTaskContinuationCore intact
+    $cliTaskCore = $cliTask.PSObject.Copy()
+    $cliTaskCore | Add-Member -NotePropertyName CwdLeaf -NotePropertyValue 'cli_work' -Force
+    foreach ($cliCode in @('CLI_DIALOG_START_UNVERIFIED', 'CLI_DIALOG_EXITED_EARLY', 'CLI_DIALOG_TURN_ERROR')) {
+        $cliStPre = [pscustomobject]@{
+            ThreadId=$cliTid; RolloutPath=$cliTaskCore.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'
+            UnfinishedTurnId=$cliTaskCore.UnfinishedTurnId; LastStartedTurnId=$cliTaskCore.UnfinishedTurnId
+            LastStartedTsUtc=$restartUtc.AddSeconds(-10); LastCompletedTurnId=''; LastCompletedTsUtc=$null
+            LastEventTimestampUtc=$restartUtc.AddSeconds(-10); FileLength=100L; LastTurnAbortedError=''
+        }
+        $coreFail = Invoke-CodexTaskContinuationCore `
+            -PreRestartTasks @($cliTaskCore) `
+            -RestartCompletedAtUtc $restartUtc `
+            -ResumeTasks `
+            -ContinuationMode 'ExecResume' `
+            -RolloutStateProvider ({ param($p) return $cliStPre }.GetNewClosure()) `
+            -ResumeExecutor ({ param($t, $m, $pr) return [pscustomobject]@{ InvokedOk=$false; ReasonCode=$cliCode; CliWindowTitle='Codex CLI - 019a0000'; CliProcessId=4321; Detail=($cliCode + ':synth') } }.GetNewClosure())
+        Assert-Equal $coreFail.ReasonCode $cliCode ("Core preserves reason code $cliCode")
+        Assert-Equal $coreFail.TaskReports[0].CliWindowTitle 'Codex CLI - 019a0000' ("Core keeps CliWindowTitle on $cliCode")
+        Assert-Equal $coreFail.TaskReports[0].CliProcessId 4321 ("Core keeps CliProcessId on $cliCode")
+    }
+
+    # Verified ExecResume propagates CliWindowTitle and CliProcessId onto TaskReports
+    $cliPollCore = @{ N = 0 }
+    $coreCliOk = Invoke-CodexTaskContinuationCore `
+        -PreRestartTasks @($cliTaskCore) `
+        -RestartCompletedAtUtc $restartUtc `
+        -ResumeTasks `
+        -ContinuationMode 'ExecResume' `
+        -RolloutStateProvider ({
+            param($p)
+            $cliPollCore.N++
+            if ($cliPollCore.N -eq 1) {
+                return [pscustomobject]@{
+                    ThreadId=$cliTid; RolloutPath=$cliTaskCore.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'
+                    UnfinishedTurnId=$cliTaskCore.UnfinishedTurnId; LastStartedTurnId=$cliTaskCore.UnfinishedTurnId
+                    LastStartedTsUtc=$restartUtc.AddSeconds(-10); LastCompletedTurnId=''; LastCompletedTsUtc=$null
+                    LastEventTimestampUtc=$restartUtc.AddSeconds(-10); FileLength=100L; LastTurnAbortedError=''
+                }
+            }
+            $turn = '019a0000-0000-7000-8000-00000000aaaa'
+            return [pscustomobject]@{
+                ThreadId=$cliTid; RolloutPath=$cliTaskCore.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'
+                UnfinishedTurnId=$turn; LastStartedTurnId=$turn; LastStartedTsUtc=$restartUtc.AddSeconds(1)
+                LastCompletedTurnId=''; LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(2)
+                FileLength=200L; LastTurnAbortedError=''
+            }
+        }.GetNewClosure()) `
+        -ResumeExecutor ({ param($t, $m, $pr) return [pscustomobject]@{ InvokedOk=$true; ReasonCode='OK'; CliWindowTitle='Codex CLI - 019a0000'; CliProcessId=5678; Detail='OK:synth' } }.GetNewClosure())
+    Assert-True $coreCliOk.SessionContinuationVerified 'Verified ExecResume succeeds'
+    Assert-Equal $coreCliOk.TaskReports[0].CliWindowTitle 'Codex CLI - 019a0000' 'Verified ExecResume keeps CliWindowTitle'
+    Assert-Equal $coreCliOk.TaskReports[0].CliProcessId 5678 'Verified ExecResume keeps CliProcessId'
+
+    # Show-CodexCliDialogWindow accepts -ProcessId and returns false cleanly on missing window
+    Assert-True ((Get-Command Show-CodexCliDialogWindow).Parameters.ContainsKey('ProcessId')) 'Show-CodexCliDialogWindow supports -ProcessId fallback'
+    Assert-True (-not (Show-CodexCliDialogWindow -TitlePrefix 'Codex CLI - __NONEXISTENT_TITLE_9999__' -ProcessId 0)) 'Show-CodexCliDialogWindow returns false when title missing and pid 0'
 
     Write-Output "ALL $($script:PassedAssertions) STAGE-3 TASK CONTINUATION OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CODEX SESSIONS TOUCHED)."
     exit 0

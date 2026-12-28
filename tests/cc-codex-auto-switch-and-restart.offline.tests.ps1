@@ -591,6 +591,37 @@ try {
     Assert-True $ord6E2.EarlyCbPassed '6E2: ExecResume passes non-null earlyCb so it runs BEFORE Desktop relaunch'
     Assert-Equal $r6E2.Status 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' '6E2: ExecResume full status'
 
+    # 6E3: ExecResume unverified/timeout must still relaunch Desktop and keep latch CLEAR with CLI_DIALOG_* preserved
+    $latch6E3 = New-TempLatch
+    $m6E3 = New-DefaultMocks -ActivePct 5
+    $r6E3 = Invoke-AutoSwitchAndRestartCore -Apply -UnattendedAutoSwitch -AutoContinueTasks -ContinuationMode 'ExecResume' -LatchFilePath $latch6E3 `
+        -ClockProvider $m6E3.ClockProvider -ActiveQuotaProvider $m6E3.ActiveQuotaProvider `
+        -CandidateMapProvider $m6E3.CandidateMapProvider -CodexTreeProvider $m6E3.CodexTreeProvider `
+        -ConfirmProvider $m6E3.ConfirmProvider -PreSwitchVerifyProvider $m6E3.PreSwitchVerifyProvider `
+        -SwitchInvokeProvider $m6E3.SwitchInvokeProvider -PostSwitchVerifyProvider $m6E3.PostSwitchVerifyProvider `
+        -CodexRestartProvider ({
+            param($tree, $preT, $earlyCb)
+            $ec = & $earlyCb $preT ([datetime]::UtcNow)
+            return [pscustomobject]@{ RestartVerified = $true; NewRootPid = 66666; ReasonCode = 'OK'; Detail = 'ok'; EarlyContinuationResult = $ec }
+        }.GetNewClosure()) `
+        -PreRestartTaskProvider ({ return [pscustomobject]@{ UnfinishedTasks = @($fakeTask1) } }.GetNewClosure()) `
+        -TaskContinuationProvider ({
+            param($t, $u)
+            return [pscustomobject]@{ Status = 'CONTINUATION_UNVERIFIED'; ReasonCode = 'CLI_DIALOG_START_UNVERIFIED'; Detail = 'timeout'; ResumedCount = 0; SessionContinuationVerified = $false }
+        }.GetNewClosure())
+    Assert-Equal $r6E3.Status 'SWITCH_RESTART_OK_CONTINUATION_UNVERIFIED' '6E3: ExecResume failure keeps Desktop relaunch verified status'
+    Assert-Equal $r6E3.ReasonCode 'CLI_DIALOG_START_UNVERIFIED' '6E3: ExecResume preserves CLI_DIALOG_START_UNVERIFIED'
+    Assert-True ($r6E3.RestartVerified -and (-not $r6E3.LatchActive)) '6E3: RestartVerified=true and latch stays CLEAR'
+
+    # 6E4: Test-CcConflictingCliResumeProcess detects empty cmdline, exec resume, and same-thread interactive resume only
+    $target6E4 = @([pscustomobject]@{ ThreadId = '11111111-1111-4111-8111-111111111111' })
+    Assert-True (Test-CcConflictingCliResumeProcess -Processes @([pscustomobject]@{ Name = 'codex.exe'; CommandLine = '' }) -TargetTasks $target6E4) '6E4a: Empty codex.exe command line fails closed'
+    Assert-True (Test-CcConflictingCliResumeProcess -Processes @([pscustomobject]@{ Name = 'codex.exe'; CommandLine = 'codex.exe -a never -s read-only exec resume --skip-git-repo-check 99999999-9999-4999-8999-999999999999 -' }) -TargetTasks $target6E4) '6E4b: Headless exec resume conflicts'
+    Assert-True (Test-CcConflictingCliResumeProcess -Processes @([pscustomobject]@{ Name = 'codex.exe'; CommandLine = 'codex.exe resume -C "C:\work" 11111111-1111-4111-8111-111111111111 prompt' }) -TargetTasks $target6E4) '6E4c: Same-thread interactive codex resume conflicts'
+    Assert-True (-not (Test-CcConflictingCliResumeProcess -Processes @([pscustomobject]@{ Name = 'codex.exe'; CommandLine = 'codex.exe resume -C "C:\work" 22222222-2222-4222-8222-222222222222 prompt' }) -TargetTasks $target6E4)) '6E4d: Different-thread interactive codex resume allowed'
+    Assert-True (-not (Test-CcConflictingCliResumeProcess -Processes @([pscustomobject]@{ Name = 'codex.exe'; CommandLine = 'codex.exe app-server --listen stdio://' }) -TargetTasks $target6E4)) '6E4e: Non-resume app-server allowed'
+    Assert-True (-not (Test-CcConflictingCliResumeProcess -Processes @([pscustomobject]@{ Name = 'notepad.exe'; CommandLine = 'notepad.exe resume 11111111-1111-4111-8111-111111111111' }) -TargetTasks $target6E4)) '6E4f: Non-codex process ignored'
+
     # 6F: Custom QuotaThresholdPercent & QuotaThresholdOperator + BypassQuotaGateOnRecentUsageLimit
     Assert-True (Test-QuotaTriggersSwitch -RemainingPercent 10 -ThresholdPercent 10 -Operator 'LessThanOrEqual') '6F1: 10% triggers <= 10%'
     Assert-True (-not (Test-QuotaTriggersSwitch -RemainingPercent 10 -ThresholdPercent 10 -Operator 'LessThan')) '6F2: 10% does not trigger < 10%'

@@ -118,6 +118,36 @@ function Test-CcTaskEvent {
     return $Key -ceq (Get-CcLimitEventKey $Task.ThreadId $Task.UnfinishedTurnId $eventTime)
 }
 
+function Test-CcConflictingCliResumeProcess {
+    param(
+        [AllowEmptyCollection()][object[]]$Processes = @(),
+        [AllowEmptyCollection()][object[]]$TargetTasks = @()
+    )
+    $targetIds = [Collections.Generic.List[string]]::new()
+    foreach ($t in @($TargetTasks)) {
+        if ($null -eq $t -or -not $t.PSObject.Properties['ThreadId']) { continue }
+        $tid = [string]$t.ThreadId
+        $parsed = [guid]::Empty
+        if ($tid.Length -eq 36 -and [guid]::TryParseExact($tid, 'D', [ref]$parsed) -and $parsed -ne [guid]::Empty) {
+            $targetIds.Add($tid)
+        }
+    }
+    foreach ($p in @($Processes)) {
+        if ($null -eq $p -or -not $p.PSObject.Properties['Name']) { continue }
+        if ([string]$p.Name -ine 'codex.exe') { continue }
+        $cmd = if ($p.PSObject.Properties['CommandLine'] -and $null -ne $p.CommandLine) { [string]$p.CommandLine } else { '' }
+        if ([string]::IsNullOrWhiteSpace($cmd)) { return $true }
+        if ($cmd -match '\bexec\b.*\bresume\b') { return $true }
+        if ($cmd -match '\bresume\b') {
+            foreach ($tid in $targetIds) {
+                $pat = '(?i)(?:^|[\s"''])' + [regex]::Escape($tid) + '(?:[\s"'']|$)'
+                if ($cmd -match $pat) { return $true }
+            }
+        }
+    }
+    return $false
+}
+
 function Read-CcTaskSnapshot([scriptblock]$Provider,[string]$EventKey='') {
     if ($null -eq $Provider) { throw 'TASK_SCAN_FAILED' }
     $snapshot = & $Provider
@@ -2071,10 +2101,31 @@ try {
         if ($survivors.Count) { throw 'DESKTOP_INSTANCE_OR_CHILD_REMAINS' }
         $earlyContRes = $null
         if ($null -ne $earlyResumeCallback -and @($preTasksForEarlyResume).Count -gt 0) {
-            if (@($remaining | Where-Object { $_.Name -ieq 'codex.exe' -and
-                (!$_.CommandLine -or $_.CommandLine -match '\bexec\b.*\bresume\b') }).Count) { throw 'POSSIBLE_EXTERNAL_WRITER' }
-            $earlyContRes = & $earlyResumeCallback $preTasksForEarlyResume ([datetime]::UtcNow)
-            if ($null -eq $earlyContRes -or !$earlyContRes.SessionContinuationVerified) { throw 'EXEC_COMPLETION_UNVERIFIED' }
+            if (Test-CcConflictingCliResumeProcess -Processes $remaining -TargetTasks $preTasksForEarlyResume) {
+                $earlyContRes = [pscustomobject]@{
+                    Status                      = 'CONTINUATION_UNVERIFIED'
+                    ReasonCode                  = 'CLI_DIALOG_CONFLICT_ACTIVE'
+                    Detail                      = 'Another codex resume process is already active for this thread or via exec resume; skipped duplicate CLI launch.'
+                    DetectedCount               = @($preTasksForEarlyResume).Count
+                    ResumedCount                = 0
+                    SessionContinuationVerified = $false
+                    TaskReports                 = @()
+                }
+            } else {
+                try {
+                    $earlyContRes = & $earlyResumeCallback $preTasksForEarlyResume ([datetime]::UtcNow)
+                } catch {
+                    $earlyContRes = [pscustomobject]@{
+                        Status                      = 'CONTINUATION_UNVERIFIED'
+                        ReasonCode                  = 'CONTINUATION_EXEC_FAILED'
+                        Detail                      = "Interactive CLI continuation threw: $($_.Exception.Message)"
+                        DetectedCount               = @($preTasksForEarlyResume).Count
+                        ResumedCount                = 0
+                        SessionContinuationVerified = $false
+                        TaskReports                 = @()
+                    }
+                }
+            }
         }
 
         # Step 10C: Relaunch OpenAI.Codex Desktop cleanly
@@ -2141,8 +2192,16 @@ try {
             if ($newTree.CreatedUtc -lt $launchTime.AddMilliseconds(-1)) { $launch.InputTick = -1L }
         }
         if ($ContinuationMode -ceq 'ExecResume' -and $null -ne $earlyContRes -and $earlyContRes.SessionContinuationVerified -and @($preTasksForEarlyResume).Count -ge 1) {
-            $cliPrefix = 'Codex CLI - ' + ([string](@($preTasksForEarlyResume)[0].ThreadId)).Substring(0, 8)
-            try { [void](Show-CodexCliDialogWindow -TitlePrefix $cliPrefix) } catch {}
+            $firstRep = if ($earlyContRes.PSObject.Properties['TaskReports'] -and @($earlyContRes.TaskReports).Count -ge 1) { @($earlyContRes.TaskReports)[0] } else { $null }
+            $cliPrefix = if ($null -ne $firstRep -and $firstRep.PSObject.Properties['CliWindowTitle'] -and (-not [string]::IsNullOrWhiteSpace([string]$firstRep.CliWindowTitle))) {
+                [string]$firstRep.CliWindowTitle
+            } else {
+                'Codex CLI - ' + ([string](@($preTasksForEarlyResume)[0].ThreadId)).Substring(0, 8)
+            }
+            $cliPid = if ($null -ne $firstRep -and $firstRep.PSObject.Properties['CliProcessId'] -and [int]$firstRep.CliProcessId -gt 0) {
+                [int]$firstRep.CliProcessId
+            } else { 0 }
+            try { [void](Show-CodexCliDialogWindow -TitlePrefix $cliPrefix -ProcessId $cliPid) } catch {}
         }
         return [pscustomobject]@{ RestartVerified=$true; NewRootPid=$newRootPid; ReasonCode='OK'; Detail='Desktop restart verified.'
             EarlyContinuationResult=$earlyContRes; DesktopLaunch=$launch }

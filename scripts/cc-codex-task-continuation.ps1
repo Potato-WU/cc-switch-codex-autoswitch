@@ -797,23 +797,28 @@ function Invoke-CodexTaskContinuationCore {
             continue
         }
 
+        $cliTitle = if ($null -ne $execRes -and $execRes.PSObject.Properties['CliWindowTitle'] -and $null -ne $execRes.CliWindowTitle) { [string]$execRes.CliWindowTitle } else { '' }
+        $cliPid   = if ($null -ne $execRes -and $execRes.PSObject.Properties['CliProcessId'] -and $null -ne $execRes.CliProcessId) { [int]$execRes.CliProcessId } else { 0 }
+
         if ($null -eq $execRes -or (-not [bool]$execRes.InvokedOk)) {
             $allVerified = $false
             if (!$firstFailureCode) {
                 $firstFailureCode = 'CONTINUATION_EXEC_FAILED'
                 if ($null -ne $execRes -and $execRes.PSObject.Properties['ReasonCode'] -and
-                    [string]$execRes.ReasonCode -cmatch '^DESKTOP_[A-Z_]{1,60}$') { $firstFailureCode = $execRes.ReasonCode }
+                    [string]$execRes.ReasonCode -cmatch '^(?:DESKTOP|CLI_DIALOG)_[A-Z_]{1,60}$') { $firstFailureCode = $execRes.ReasonCode }
             }
             $dt = if ($null -ne $execRes) { [string]$execRes.Detail } else { 'Continuation executor returned failure.' }
             $reports.Add([pscustomobject]@{
-                ThreadId  = [string]$task.ThreadId
-                CwdLeaf   = [string]$task.CwdLeaf
-                PreState  = [string]$task.State
-                OldTurnId = [string]$task.UnfinishedTurnId
-                NewTurnId = ''
-                Action    = $ContinuationMode
-                Verified  = $false
-                Detail    = $dt
+                ThreadId       = [string]$task.ThreadId
+                CwdLeaf        = [string]$task.CwdLeaf
+                PreState       = [string]$task.State
+                OldTurnId      = [string]$task.UnfinishedTurnId
+                NewTurnId      = ''
+                Action         = $ContinuationMode
+                Verified       = $false
+                CliWindowTitle = $cliTitle
+                CliProcessId   = $cliPid
+                Detail         = $dt
             })
             continue
         }
@@ -831,28 +836,32 @@ function Invoke-CodexTaskContinuationCore {
             if ($receipt) { [IO.File]::WriteAllText($receipt,('VERIFIED ' + [datetime]::UtcNow.ToString('o')),[Text.Encoding]::ASCII) }
             $verifiedCount++
             $reports.Add([pscustomobject]@{
-                ThreadId  = [string]$task.ThreadId
-                CwdLeaf   = [string]$task.CwdLeaf
-                PreState  = [string]$task.State
-                OldTurnId = [string]$task.UnfinishedTurnId
-                NewTurnId = [string]$check.NewTurnId
-                Action    = if ($check.Completed) { 'RESUMED_COMPLETED_VERIFIED' } else { 'RESUMED_RUNNING_VERIFIED' }
-                Verified  = $true
-                Detail    = $check.Detail
+                ThreadId       = [string]$task.ThreadId
+                CwdLeaf        = [string]$task.CwdLeaf
+                PreState       = [string]$task.State
+                OldTurnId      = [string]$task.UnfinishedTurnId
+                NewTurnId      = [string]$check.NewTurnId
+                Action         = if ($check.Completed) { 'RESUMED_COMPLETED_VERIFIED' } else { 'RESUMED_RUNNING_VERIFIED' }
+                Verified       = $true
+                CliWindowTitle = $cliTitle
+                CliProcessId   = $cliPid
+                Detail         = $check.Detail
             })
         } else {
             $allVerified = $false
             $code = if ($ContinuationMode -ceq 'QueueResume') { 'QUEUED_UNVERIFIED_START' } else { 'CONTINUATION_UNVERIFIED_NO_NEW_TURN' }
             if ($firstFailureCode -eq '') { $firstFailureCode = $code }
             $reports.Add([pscustomobject]@{
-                ThreadId  = [string]$task.ThreadId
-                CwdLeaf   = [string]$task.CwdLeaf
-                PreState  = [string]$task.State
-                OldTurnId = [string]$task.UnfinishedTurnId
-                NewTurnId = ''
-                Action    = $code
-                Verified  = $false
-                Detail    = $check.Detail
+                ThreadId       = [string]$task.ThreadId
+                CwdLeaf        = [string]$task.CwdLeaf
+                PreState       = [string]$task.State
+                OldTurnId      = [string]$task.UnfinishedTurnId
+                NewTurnId      = ''
+                Action         = $code
+                Verified       = $false
+                CliWindowTitle = $cliTitle
+                CliProcessId   = $cliPid
+                Detail         = $check.Detail
             })
         }
     }
@@ -1682,6 +1691,20 @@ namespace CcCodexDesktopUi {
             return found;
         }
 
+        public static IntPtr FindTopWindowForPid(int targetPid) {
+            if (targetPid <= 0) return IntPtr.Zero;
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((h, lp) => {
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if ((int)pid != targetPid) return true;
+                if (!IsWindowVisible(h)) return true;
+                found = h;
+                return false;
+            }, IntPtr.Zero);
+            return found;
+        }
+
         public static bool BringWindowToFront(IntPtr h) {
             if (h == IntPtr.Zero) return false;
             if (IsIconic(h)) ShowWindow(h, 9);
@@ -2163,6 +2186,7 @@ function Build-CodexInteractiveCliLaunchSpec {
     if ($wtReady) {
         $wtArgs = '-w new -d ' + (Format-Win32CommandLineArg $workDir) +
             ' --title ' + (Format-Win32CommandLineArg $title) +
+            ' --suppressApplicationTitle' +
             ' -- ' + (Format-Win32CommandLineArg $CodexExe) + ' ' + $codexArgs
         return [pscustomobject]@{
             LauncherKind     = 'WindowsTerminal'
@@ -2258,10 +2282,23 @@ function Wait-CodexInteractiveCliTurnStart {
 }
 
 function Show-CodexCliDialogWindow {
-    param([Parameter(Mandatory = $true)][string]$TitlePrefix)
+    param(
+        [string]$TitlePrefix = '',
+        [int]$ProcessId = 0
+    )
     try {
         Ensure-CodexDesktopUiWin32Helper
-        $h = [CcCodexDesktopUi.Win32]::FindTopWindowByTitlePrefix($TitlePrefix)
+        $h = [IntPtr]::Zero
+        if (-not [string]::IsNullOrEmpty($TitlePrefix)) {
+            $h = [CcCodexDesktopUi.Win32]::FindTopWindowByTitlePrefix($TitlePrefix)
+        }
+        if ($h -eq [IntPtr]::Zero -and $ProcessId -gt 0) {
+            $h = [CcCodexDesktopUi.Win32]::FindTopWindowForPid($ProcessId)
+            if ($h -eq [IntPtr]::Zero) {
+                $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+                if ($null -ne $p) { $h = [IntPtr]$p.MainWindowHandle }
+            }
+        }
         if ($h -eq [IntPtr]::Zero) { return $false }
         return [bool][CcCodexDesktopUi.Win32]::BringWindowToFront($h)
     } catch {
@@ -2310,8 +2347,9 @@ function Invoke-LiveCodexResumeExecutor {
         $wtPath = if ($null -ne $wtCmd) { [string]$wtCmd.Source } else { '' }
         $spec = Build-CodexInteractiveCliLaunchSpec -CodexExe $codexExe -Task $Task -PromptText $PromptText -WindowsTerminalExe $wtPath
         $proc = Start-Process -FilePath $spec.FilePath -ArgumentList $spec.Arguments -WorkingDirectory $spec.WorkingDirectory -WindowStyle Normal -PassThru
+        $cliPid = if ($spec.LauncherKind -ceq 'DirectConsole' -and $null -ne $proc) { [int]$proc.Id } else { 0 }
         $exitCheck = if ($spec.LauncherKind -ceq 'DirectConsole' -and $null -ne $proc) {
-            ({ return ($proc.HasExited -and $proc.ExitCode -ne 0) }.GetNewClosure())
+            ({ return [bool]$proc.HasExited }.GetNewClosure())
         } else { $null }
         $rolloutFn = Get-Command Get-CodexRolloutLifecycleState -CommandType Function
         $waitRes = Wait-CodexInteractiveCliTurnStart `
@@ -2321,12 +2359,13 @@ function Invoke-LiveCodexResumeExecutor {
             -ProcessExitChecker $exitCheck `
             -TimeoutSec ([Math]::Max(45, $VerifyStartTimeoutSec)) `
             -PollIntervalMs 500
-        [void](Show-CodexCliDialogWindow -TitlePrefix $spec.WindowTitle)
+        [void](Show-CodexCliDialogWindow -TitlePrefix $spec.WindowTitle -ProcessId $cliPid)
         return [pscustomobject]@{
             InvokedOk      = [bool]$waitRes.InvokedOk
             ReasonCode     = [string]$waitRes.ReasonCode
             LauncherKind   = [string]$spec.LauncherKind
             CliWindowTitle = [string]$spec.WindowTitle
+            CliProcessId   = $cliPid
             Detail         = "$($waitRes.ReasonCode):$($waitRes.Detail)"
         }
     }
