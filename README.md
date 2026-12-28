@@ -70,7 +70,7 @@ cc-switch-codex-autoswitch/
 └── tests/
     ├── cc-codex-scheme-c.offline.tests.ps1              # 98 项断言（含事件源键契约、FSW、并发轮转与失败升级）
     ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 398 项断言（含第二来源路径恢复、PID 复用防误判、切前复查与细分页面错误码）
-    ├── cc-codex-task-continuation.offline.tests.ps1     # 506 项断言（含强制输入保护粘滞拒发、最多一次提交、侧栏滚动与隐藏镜像、64 MiB 尾扫）
+    ├── cc-codex-task-continuation.offline.tests.ps1     # 525 项断言（含交互式 CLI 对话框唤醒、最多一次提交、侧栏滚动与隐藏镜像、64 MiB 尾扫）
     ├── cc-codex-candidate-card-map.readonly.offline.tests.ps1 # 152 项断言（含窗口身份复核、0-100 阈值筛选与空池单次重试）
     └── cc-codex-card-switch-windowfix.probe.offline.tests.ps1 # 73 项断言（含 HWND/PID 恢复校验与 Codex 卡页守卫）
 ```
@@ -105,7 +105,7 @@ cd cc-switch-codex-autoswitch
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
 ```
 
-预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**1,227 项断言**）。
+预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**1,246 项断言**）。
 
 ### 3. 初始化配置并创建桌面快捷方式
 
@@ -165,7 +165,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-
 | 模式 | 工作原理 | 桌面端锁定 | 推荐场景 |
 | --- | --- | --- | --- |
 | `DesktopUiResume`（默认） | 深链直达原会话 → `WM_GETOBJECT` 唤醒 DOM UIA → 校对工具栏标题与草稿保护 → 原生发送 `继续完成任务` → 轮询 rollout 验证新 `TurnId` | **无锁**（输入框完全正常） | 日常使用首选 |
-| `ExecResume`（备用） | 以只读沙箱 `-s read-only` 调用后台 CLI 续接，同步等待进程退出及新轮次完成后再拉起桌面端 | 执行期间会话临时锁定 | 桌面 UI 结构变更时的兜底 |
+| `ExecResume`（备用） | 优先拉起可见前台交互式终端（`wt.exe`，缺省或路径/提示词含 `;` 时回退原生控制台）运行 `codex.exe resume -C <Cwd> <ThreadId> <Prompt>`，轮询 rollout 确认新 `TurnId` 后保留窗口并在桌面端重启完成后重新置前（另保留 `-HeadlessExecOnly` 无头只读模式） | 可直接在前台 CLI 对话框查看输出并继续输入提示词 | 桌面 UI 异常或希望直接用 CLI 交互续接时 |
 | `DetectOnly` | 完成切号、定向重启与会话定位，仅报告检测到的未完成任务，不自动发送消息 | 无锁 | 希望人工审阅后再继续的场景 |
 
 ---

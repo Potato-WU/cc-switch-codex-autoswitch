@@ -1171,6 +1171,89 @@ try {
     $changedPath.Originator='Other'
     Assert-True (!(Test-RolloutShowsNewResumedTurn $fakeTask $changedPath $restartUtc).Verified) 'Another client cannot prove this attempt'
 
+    # ==============================================================================
+    # Group: Interactive CLI Dialog Wake-up Helpers (ExecResume enhancement)
+    # ==============================================================================
+    Assert-Equal (Format-Win32CommandLineArg 'plain') 'plain' 'Win32 arg plain'
+    Assert-Equal (Format-Win32CommandLineArg '') '""' 'Win32 arg empty'
+    Assert-Equal (Format-Win32CommandLineArg 'C:\my dir\proj') '"C:\my dir\proj"' 'Win32 arg spaces'
+    Assert-Equal (Format-Win32CommandLineArg 'say "hi"') '"say \"hi\""' 'Win32 arg embedded quotes'
+    Assert-Equal (Format-Win32CommandLineArg 'C:\dir with space\') '"C:\dir with space\\"' 'Win32 arg trailing backslash'
+
+    $cliDir = Join-Path $tempRoot 'cli_proj'
+    [void][IO.Directory]::CreateDirectory($cliDir)
+    $cliTid = '019a0000-0000-7000-8000-000000000abc'
+    $cliTask = [pscustomobject]@{
+        ThreadId         = $cliTid
+        UnfinishedTurnId = '019a0000-0000-7000-8000-000000000def'
+        RolloutPath      = (Join-Path $tempRoot 'cli_rollout.jsonl')
+        Cwd              = $cliDir
+        SandboxType      = 'workspace-write'
+        ApprovalPolicy   = 'never'
+        Originator       = 'Codex Desktop'
+        State            = 'IN_PROGRESS'
+        LastStartedTurnId = '019a0000-0000-7000-8000-000000000def'
+        LastEventTimestampUtc = $restartUtc.AddSeconds(-10)
+        FileLength       = 100L
+    }
+    $cliPrompt = -join @([char]0x7EE7, [char]0x7EED, [char]0x5B8C, [char]0x6210, [char]0x4EFB, [char]0x52A1)
+    $wtSpec = Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\Program Files\Codex\codex.exe' -Task $cliTask -PromptText $cliPrompt -WindowsTerminalExe 'C:\Tools\wt.exe' -SkipTerminalPathCheck
+    Assert-Equal $wtSpec.LauncherKind 'WindowsTerminal' 'Prefers wt.exe when available and safe'
+    Assert-Equal $wtSpec.WindowTitle 'Codex CLI - 019a0000' 'Stable ASCII CLI window title'
+    Assert-True ($wtSpec.Arguments.Contains('-w new -d ') -and $wtSpec.Arguments.Contains('resume -C ') -and $wtSpec.Arguments.Contains($cliTid)) 'wt args include resume -C and exact thread id'
+    Assert-True (-not $wtSpec.Arguments.Contains('dangerously-bypass')) 'Never uses bypass flag'
+
+    $fbNoWt = Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\Program Files\Codex\codex.exe' -Task $cliTask -PromptText $cliPrompt -WindowsTerminalExe ''
+    Assert-Equal $fbNoWt.LauncherKind 'DirectConsole' 'Falls back to DirectConsole without wt.exe'
+
+    $fbSemi = Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\Program Files\Codex\codex.exe' -Task $cliTask -PromptText 'continue;echo hi' -WindowsTerminalExe 'C:\Tools\wt.exe' -SkipTerminalPathCheck
+    Assert-Equal $fbSemi.LauncherKind 'DirectConsole' 'Semicolon prompt falls back to DirectConsole to prevent wt splitting'
+
+    $badCliDir = Join-Path $tempRoot 'cli;semi'
+    [void][IO.Directory]::CreateDirectory($badCliDir)
+    $cliTaskSemiDir = $cliTask.PSObject.Copy()
+    $cliTaskSemiDir.Cwd = $badCliDir
+    $fbSemiDir = Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\Program Files\Codex\codex.exe' -Task $cliTaskSemiDir -PromptText $cliPrompt -WindowsTerminalExe 'C:\Tools\wt.exe' -SkipTerminalPathCheck
+    Assert-Equal $fbSemiDir.LauncherKind 'DirectConsole' 'Semicolon Cwd falls back to DirectConsole'
+
+    $threwDash = $false; try { [void](Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\codex.exe' -Task $cliTask -PromptText '-bad') } catch { $threwDash = $true }
+    Assert-True $threwDash 'Dash-prefixed prompt rejected'
+    $threwNl = $false; try { [void](Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\codex.exe' -Task $cliTask -PromptText "line1`nline2") } catch { $threwNl = $true }
+    Assert-True $threwNl 'Multiline prompt rejected'
+    $cliTaskBadTid = $cliTask.PSObject.Copy(); $cliTaskBadTid.ThreadId = 'not-a-uuid'
+    $threwTid = $false; try { [void](Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\codex.exe' -Task $cliTaskBadTid -PromptText $cliPrompt) } catch { $threwTid = $true }
+    Assert-True $threwTid 'Invalid thread id rejected'
+
+    $cliPolls = @{ N = 0 }
+    $cliOk = Wait-CodexInteractiveCliTurnStart -Task $cliTask -RestartCompletedAtUtc $restartUtc -TimeoutSec 5 -PollIntervalMs 1 -RolloutStateProvider {
+        param($p)
+        $cliPolls.N++
+        $turn = if ($cliPolls.N -ge 3) { '019a0000-0000-7000-8000-000000009999' } else { $cliTask.UnfinishedTurnId }
+        return [pscustomobject]@{
+            ThreadId=$cliTid; RolloutPath=$cliTask.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'
+            UnfinishedTurnId=$turn; LastStartedTurnId=$turn; LastStartedTsUtc=$restartUtc.AddSeconds(1)
+            LastCompletedTurnId=''; LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(2)
+            FileLength=200L; LastTurnAbortedError=''
+        }
+    }
+    Assert-True ($cliOk.InvokedOk -and $cliOk.Verified -and $cliOk.ReasonCode -ceq 'OK' -and $cliOk.NewTurnId -ceq '019a0000-0000-7000-8000-000000009999') 'Wait-CodexInteractiveCliTurnStart verifies new turn on poll 3'
+
+    $cliEarly = Wait-CodexInteractiveCliTurnStart -Task $cliTask -RestartCompletedAtUtc $restartUtc -TimeoutSec 5 -PollIntervalMs 1 -ProcessExitChecker { $true } -RolloutStateProvider {
+        param($p)
+        return [pscustomobject]@{
+            ThreadId=$cliTid; RolloutPath=$cliTask.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'
+            UnfinishedTurnId=$cliTask.UnfinishedTurnId; LastStartedTurnId=$cliTask.UnfinishedTurnId; LastStartedTsUtc=$restartUtc.AddSeconds(-10)
+            LastCompletedTurnId=''; LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(-10)
+            FileLength=100L; LastTurnAbortedError=''
+        }
+    }
+    Assert-True ((-not $cliEarly.InvokedOk) -and $cliEarly.ReasonCode -ceq 'CLI_DIALOG_EXITED_EARLY') 'Early CLI exit detected cleanly'
+
+    $cliTimeout = Wait-CodexInteractiveCliTurnStart -Task $cliTask -RestartCompletedAtUtc $restartUtc -TimeoutSec 1 -PollIntervalMs 50 -RolloutStateProvider { param($p) return $null }
+    Assert-True ((-not $cliTimeout.InvokedOk) -and $cliTimeout.ReasonCode -ceq 'CLI_DIALOG_START_UNVERIFIED') 'CLI start timeout reported cleanly'
+
+    Assert-True ((Get-Command Invoke-LiveCodexResumeExecutor).Parameters.ContainsKey('HeadlessExecOnly')) 'Invoke-LiveCodexResumeExecutor keeps HeadlessExecOnly fallback switch'
+
     Write-Output "ALL $($script:PassedAssertions) STAGE-3 TASK CONTINUATION OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CODEX SESSIONS TOUCHED)."
     exit 0
 } finally {

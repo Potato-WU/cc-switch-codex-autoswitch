@@ -1658,11 +1658,36 @@ namespace CcCodexDesktopUi {
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
         [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lp);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int nCmdShow);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
         [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr res);
+
+        public static IntPtr FindTopWindowByTitlePrefix(string prefix) {
+            if (string.IsNullOrEmpty(prefix)) return IntPtr.Zero;
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((h, lp) => {
+                if (!IsWindowVisible(h)) return true;
+                var tb = new StringBuilder(512);
+                GetWindowText(h, tb, 512);
+                if (tb.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) {
+                    found = h;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        public static bool BringWindowToFront(IntPtr h) {
+            if (h == IntPtr.Zero) return false;
+            if (IsIconic(h)) ShowWindow(h, 9);
+            else ShowWindow(h, 5);
+            return SetForegroundWindow(h);
+        }
 
         public static List<IntPtr> GetTopChromeWindowsForPid(int targetPid) {
             var list = new List<IntPtr>();
@@ -2088,6 +2113,162 @@ function Invoke-LiveCodexDesktopUiResume {
     }
 }
 
+function Format-Win32CommandLineArg {
+    param([AllowEmptyString()][string]$Arg)
+    if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    for ($i = 0; $i -lt $Arg.Length; $i++) {
+        $ch = $Arg[$i]
+        if ($ch -eq '\') {
+            $bs++
+        } elseif ($ch -eq '"') {
+            [void]$sb.Append('\', ($bs * 2) + 1)
+            [void]$sb.Append('"')
+            $bs = 0
+        } else {
+            if ($bs -gt 0) { [void]$sb.Append('\', $bs); $bs = 0 }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Build-CodexInteractiveCliLaunchSpec {
+    param(
+        [Parameter(Mandatory = $true)][string]$CodexExe,
+        [Parameter(Mandatory = $true)]$Task,
+        [Parameter(Mandatory = $true)][string]$PromptText,
+        [AllowNull()][string]$WindowsTerminalExe = '',
+        [switch]$SkipTerminalPathCheck
+    )
+    if ([string]::IsNullOrWhiteSpace($CodexExe)) { throw 'INVALID_CODEX_EXE' }
+    if ($null -eq $Task -or !(Test-CcThreadId ([string]$Task.ThreadId))) { throw 'INVALID_THREAD_ID' }
+    if (!(Test-CcExecContext $Task)) { throw 'UNVERIFIED_CONTEXT' }
+    if ([string]::IsNullOrWhiteSpace($PromptText) -or $PromptText -match '[\0\r\n]' -or $PromptText.StartsWith('-')) {
+        throw 'INVALID_PROMPT_TEXT'
+    }
+    $threadId = [string]$Task.ThreadId
+    $workDir  = [string]$Task.Cwd
+    $title    = 'Codex CLI - ' + $threadId.Substring(0, 8)
+    $codexArgs = 'resume -C ' + (Format-Win32CommandLineArg $workDir) + ' ' + $threadId + ' ' + (Format-Win32CommandLineArg $PromptText)
+
+    $hasSemicolon = $workDir.Contains(';') -or $CodexExe.Contains(';') -or $PromptText.Contains(';')
+    $wtReady = (-not [string]::IsNullOrWhiteSpace($WindowsTerminalExe)) -and (-not $hasSemicolon) -and
+        ($SkipTerminalPathCheck -or (Test-Path -LiteralPath $WindowsTerminalExe -PathType Leaf))
+    if ($wtReady) {
+        $wtArgs = '-w new -d ' + (Format-Win32CommandLineArg $workDir) +
+            ' --title ' + (Format-Win32CommandLineArg $title) +
+            ' -- ' + (Format-Win32CommandLineArg $CodexExe) + ' ' + $codexArgs
+        return [pscustomobject]@{
+            LauncherKind     = 'WindowsTerminal'
+            FilePath         = $WindowsTerminalExe
+            WorkingDirectory = $workDir
+            Arguments        = $wtArgs
+            WindowTitle      = $title
+            ThreadId         = $threadId
+        }
+    }
+    return [pscustomobject]@{
+        LauncherKind     = 'DirectConsole'
+        FilePath         = $CodexExe
+        WorkingDirectory = $workDir
+        Arguments        = $codexArgs
+        WindowTitle      = $title
+        ThreadId         = $threadId
+    }
+}
+
+function Wait-CodexInteractiveCliTurnStart {
+    param(
+        [Parameter(Mandatory = $true)]$Task,
+        [Parameter(Mandatory = $true)][datetime]$RestartCompletedAtUtc,
+        [Parameter(Mandatory = $true)][scriptblock]$RolloutStateProvider,
+        [AllowNull()][scriptblock]$ProcessExitChecker = $null,
+        [int]$TimeoutSec = 45,
+        [int]$PollIntervalMs = 500
+    )
+    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSec))
+    do {
+        $st = $null
+        try { $st = & $RolloutStateProvider ([string]$Task.RolloutPath) } catch { $st = $null }
+        if ($null -ne $st -and $st.Originator -ceq 'Codex Desktop' -and $st.RolloutPath -ieq $Task.RolloutPath) {
+            $chk = Test-RolloutShowsNewResumedTurn -PreTask $Task -PostState $st -RestartCompletedAtUtc $RestartCompletedAtUtc
+            if ($chk.Verified) {
+                return [pscustomobject]@{
+                    InvokedOk  = $true
+                    Verified   = $true
+                    NewTurnId  = [string]$chk.NewTurnId
+                    ReasonCode = 'OK'
+                    Detail     = 'CLI_DIALOG_RESUMED_VERIFIED'
+                }
+            }
+            if ($chk.Detail -like 'Resumed turn ended with error*') {
+                return [pscustomobject]@{
+                    InvokedOk  = $false
+                    Verified   = $false
+                    NewTurnId  = ''
+                    ReasonCode = 'CLI_DIALOG_TURN_ERROR'
+                    Detail     = [string]$chk.Detail
+                }
+            }
+        }
+        $exitedEarly = $false
+        if ($null -ne $ProcessExitChecker) {
+            try { $exitedEarly = [bool](& $ProcessExitChecker) } catch { $exitedEarly = $false }
+        }
+        if ($exitedEarly) {
+            $finalSt = $null
+            try { $finalSt = & $RolloutStateProvider ([string]$Task.RolloutPath) } catch { $finalSt = $null }
+            if ($null -ne $finalSt -and $finalSt.Originator -ceq 'Codex Desktop' -and $finalSt.RolloutPath -ieq $Task.RolloutPath) {
+                $fchk = Test-RolloutShowsNewResumedTurn -PreTask $Task -PostState $finalSt -RestartCompletedAtUtc $RestartCompletedAtUtc
+                if ($fchk.Verified) {
+                    return [pscustomobject]@{
+                        InvokedOk  = $true
+                        Verified   = $true
+                        NewTurnId  = [string]$fchk.NewTurnId
+                        ReasonCode = 'OK'
+                        Detail     = 'CLI_DIALOG_RESUMED_VERIFIED'
+                    }
+                }
+            }
+            return [pscustomobject]@{
+                InvokedOk  = $false
+                Verified   = $false
+                NewTurnId  = ''
+                ReasonCode = 'CLI_DIALOG_EXITED_EARLY'
+                Detail     = 'Interactive CLI exited before a new turn was recorded.'
+            }
+        }
+        if ((Get-Date) -lt $deadline -and $PollIntervalMs -gt 0) {
+            Start-Sleep -Milliseconds $PollIntervalMs
+        }
+    } while ((Get-Date) -lt $deadline)
+    return [pscustomobject]@{
+        InvokedOk  = $false
+        Verified   = $false
+        NewTurnId  = ''
+        ReasonCode = 'CLI_DIALOG_START_UNVERIFIED'
+        Detail     = 'Timed out waiting for interactive CLI to record a new turn in rollout.'
+    }
+}
+
+function Show-CodexCliDialogWindow {
+    param([Parameter(Mandatory = $true)][string]$TitlePrefix)
+    try {
+        Ensure-CodexDesktopUiWin32Helper
+        $h = [CcCodexDesktopUi.Win32]::FindTopWindowByTitlePrefix($TitlePrefix)
+        if ($h -eq [IntPtr]::Zero) { return $false }
+        return [bool][CcCodexDesktopUi.Win32]::BringWindowToFront($h)
+    } catch {
+        return $false
+    }
+}
+
 function Invoke-LiveCodexResumeExecutor {
     param(
         [Parameter(Mandatory = $true)]$Task,
@@ -2098,7 +2279,8 @@ function Invoke-LiveCodexResumeExecutor {
         [int]$VerifyStartTimeoutSec = 30,
         [int]$MaxContinueAttempts = 5,
         [switch]$RestoreWindowIfMinimized,
-        [AllowNull()]$DesktopLaunch = $null
+        [AllowNull()]$DesktopLaunch = $null,
+        [switch]$HeadlessExecOnly
     )
 
     if (!(Test-CcThreadId $Task.ThreadId)) { throw 'INVALID_THREAD_ID' }
@@ -2122,7 +2304,34 @@ function Invoke-LiveCodexResumeExecutor {
         !$_.ExecutablePath -or $_.ExecutablePath -ieq $desktopExe
     }).Count) { throw 'DESKTOP_STILL_RUNNING' }
 
-    # Direct process creation. Do not inherit a prior bypass policy or persist input/output.
+    if (-not $HeadlessExecOnly) {
+        if (!(Test-CcSameOpenTurn $Task (Get-CodexRolloutLifecycleState $Task.RolloutPath))) { throw 'TURN_CHANGED' }
+        $wtCmd = Get-Command 'wt.exe' -ErrorAction SilentlyContinue
+        $wtPath = if ($null -ne $wtCmd) { [string]$wtCmd.Source } else { '' }
+        $spec = Build-CodexInteractiveCliLaunchSpec -CodexExe $codexExe -Task $Task -PromptText $PromptText -WindowsTerminalExe $wtPath
+        $proc = Start-Process -FilePath $spec.FilePath -ArgumentList $spec.Arguments -WorkingDirectory $spec.WorkingDirectory -WindowStyle Normal -PassThru
+        $exitCheck = if ($spec.LauncherKind -ceq 'DirectConsole' -and $null -ne $proc) {
+            ({ return ($proc.HasExited -and $proc.ExitCode -ne 0) }.GetNewClosure())
+        } else { $null }
+        $rolloutFn = Get-Command Get-CodexRolloutLifecycleState -CommandType Function
+        $waitRes = Wait-CodexInteractiveCliTurnStart `
+            -Task $Task `
+            -RestartCompletedAtUtc $RestartCompletedAtUtc `
+            -RolloutStateProvider ({ param($p) & $rolloutFn -FilePath $p }.GetNewClosure()) `
+            -ProcessExitChecker $exitCheck `
+            -TimeoutSec ([Math]::Max(45, $VerifyStartTimeoutSec)) `
+            -PollIntervalMs 500
+        [void](Show-CodexCliDialogWindow -TitlePrefix $spec.WindowTitle)
+        return [pscustomobject]@{
+            InvokedOk      = [bool]$waitRes.InvokedOk
+            ReasonCode     = [string]$waitRes.ReasonCode
+            LauncherKind   = [string]$spec.LauncherKind
+            CliWindowTitle = [string]$spec.WindowTitle
+            Detail         = "$($waitRes.ReasonCode):$($waitRes.Detail)"
+        }
+    }
+
+    # Headless read-only exec fallback (-HeadlessExecOnly).
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $codexExe
     $psi.WorkingDirectory = $workDir

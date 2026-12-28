@@ -1491,7 +1491,7 @@ $continuationScriptPath = Join-Path $PSScriptRoot 'cc-codex-task-continuation.ps
 $taskLib = New-Module -ArgumentList $continuationScriptPath -ScriptBlock {
     param($source)
     . $source -LoadFunctionsOnly
-    Export-ModuleMember -Function Test-CcTurnProgress,Test-CcExecContext,Find-InterruptedCodexDesktopTasks,Invoke-CodexTaskContinuationCore,Invoke-LiveCodexResumeExecutor,Get-CodexRolloutLifecycleState,Get-CcDesktopInputSample
+    Export-ModuleMember -Function Test-CcTurnProgress,Test-CcExecContext,Find-InterruptedCodexDesktopTasks,Invoke-CodexTaskContinuationCore,Invoke-LiveCodexResumeExecutor,Get-CodexRolloutLifecycleState,Get-CcDesktopInputSample,Show-CodexCliDialogWindow
 }
 Import-Module $taskLib -Scope Local -DisableNameChecking
 if ($LoadFunctionsOnly) { return }
@@ -2139,6 +2139,10 @@ try {
                 InputTick=$launchInput.InputTick; ForegroundPid=$launchInput.ForegroundPid
                 CursorPid=$launchInput.CursorPid; ThreadId=$firstTid; RequestedUtc=$launchTime }
             if ($newTree.CreatedUtc -lt $launchTime.AddMilliseconds(-1)) { $launch.InputTick = -1L }
+        }
+        if ($ContinuationMode -ceq 'ExecResume' -and $null -ne $earlyContRes -and $earlyContRes.SessionContinuationVerified -and @($preTasksForEarlyResume).Count -ge 1) {
+            $cliPrefix = 'Codex CLI - ' + ([string](@($preTasksForEarlyResume)[0].ThreadId)).Substring(0, 8)
+            try { [void](Show-CodexCliDialogWindow -TitlePrefix $cliPrefix) } catch {}
         }
         return [pscustomobject]@{ RestartVerified=$true; NewRootPid=$newRootPid; ReasonCode='OK'; Detail='Desktop restart verified.'
             EarlyContinuationResult=$earlyContRes; DesktopLaunch=$launch }
