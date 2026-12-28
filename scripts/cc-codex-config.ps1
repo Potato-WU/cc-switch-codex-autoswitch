@@ -13,6 +13,8 @@ function Get-DefaultCcAutoSwitchConfig {
         QuotaThresholdOperator   = 'LessThanOrEqual'
         TriggerOnUsageLimitError = $true
         ContinuationMode         = 'DesktopUiResume'
+        AllowMultipleTasks       = $true
+        MaxTasksToResume         = 3
         IncludeAbortedTasks      = $false
         RestoreWindowIfMinimized = $true
         TaskLookbackMinutes      = 60
@@ -78,7 +80,7 @@ function Test-AndNormalizeCcAutoSwitchConfig {
     $known = @($def.PSObject.Properties.Name)
     $names = if ($RawConfig -is [Collections.IDictionary]) { $RawConfig.Keys } else { $RawConfig.PSObject.Properties.Name }
     foreach ($n in $names) {
-        if ($n -cin @('QuotaThresholdPercent','WatcherCooldownSeconds','ScheduleIntervalMinutes','MaxLogBytes','TaskLookbackMinutes','SchemaVersion') -and
+        if ($n -cin @('QuotaThresholdPercent','WatcherCooldownSeconds','ScheduleIntervalMinutes','MaxLogBytes','TaskLookbackMinutes','MaxTasksToResume','SchemaVersion') -and
             $RawConfig.$n -isnot [int] -and $RawConfig.$n -isnot [long] -and $RawConfig.$n -isnot [string]) { throw 'VALIDATION_ERROR:Invalid integer type.' }
         if ($n -cnotin $known -or $null -eq $RawConfig.$n -or $RawConfig.$n -is [array]) { throw 'VALIDATION_ERROR:Unexpected config key, array or null.' }
     }
@@ -109,12 +111,17 @@ function Test-AndNormalizeCcAutoSwitchConfig {
     $rawMaxLog = Get-CfgProp $RawConfig 'MaxLogBytes' $def.MaxLogBytes
     $maxLog = Parse-StrictIntInRange -RawValue ([string]$rawMaxLog) -MinValue 65536 -MaxValue 1048576 -FieldName 'MaxLogBytes'
 
+    $rawMaxTasks = Get-CfgProp $RawConfig 'MaxTasksToResume' $def.MaxTasksToResume
+    $maxTasks = Parse-StrictIntInRange -RawValue ([string]$rawMaxTasks) -MinValue 1 -MaxValue 5 -FieldName 'MaxTasksToResume'
+
     return [pscustomobject]@{
         SchemaVersion            = 1
         QuotaThresholdPercent    = $thresh
         QuotaThresholdOperator   = $op
         TriggerOnUsageLimitError = Read-CcBoolean 'TriggerOnUsageLimitError' $def.TriggerOnUsageLimitError
         ContinuationMode         = $cm
+        AllowMultipleTasks       = Read-CcBoolean 'AllowMultipleTasks' $def.AllowMultipleTasks
+        MaxTasksToResume         = $maxTasks
         IncludeAbortedTasks = Read-CcBoolean 'IncludeAbortedTasks' $def.IncludeAbortedTasks
         RestoreWindowIfMinimized = Read-CcBoolean 'RestoreWindowIfMinimized' $def.RestoreWindowIfMinimized
         TaskLookbackMinutes      = $look
@@ -143,6 +150,7 @@ function Read-CcAutoSwitchConfig {
     try { $obj = $rawText | ConvertFrom-Json } catch { throw 'CONFIG_INVALID' }
     if ($RequireExisting) {
         foreach ($key in (Get-DefaultCcAutoSwitchConfig).PSObject.Properties.Name) {
+            if ($key -cin @('AllowMultipleTasks', 'MaxTasksToResume')) { continue }
             if (!$obj.PSObject.Properties[$key]) { throw 'CONFIG_INCOMPLETE' }
         }
     }

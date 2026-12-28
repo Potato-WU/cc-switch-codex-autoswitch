@@ -1313,6 +1313,59 @@ try {
         if ($fault -eq 'multiple') { Assert-Equal $faultResult.ReasonCode 'CLI_REQUIRES_ONE_TARGET' 'A second target cannot overwrite writer state' }
     }
 
+    # Multi-task DesktopUiResume: with -AllowMultipleTasks & DesktopUiResume, both active tasks are pinned and resumed (including with TriggerEventKey)
+    $mtTask1 = $fakeUlTask.PSObject.Copy()
+    $mtTask2 = $fakeTask1.PSObject.Copy()
+    $mtTask2 | Add-Member -NotePropertyName LastEventTimestampUtc -NotePropertyValue $mtTask1.LastEventTimestampUtc.AddSeconds(2) -Force
+    $mtTask3 = $fakeTask1.PSObject.Copy(); $mtTask3.ThreadId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'; $mtTask3.UnfinishedTurnId = 'turn-mt-3'
+    $mtTask3 | Add-Member -NotePropertyName LastEventTimestampUtc -NotePropertyValue $mtTask1.LastEventTimestampUtc.AddSeconds(4) -Force
+    $mtTask4 = $fakeTask1.PSObject.Copy(); $mtTask4.ThreadId = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'; $mtTask4.UnfinishedTurnId = 'turn-mt-4'
+    $mtTask4 | Add-Member -NotePropertyName LastEventTimestampUtc -NotePropertyValue $mtTask1.LastEventTimestampUtc.AddSeconds(6) -Force
+    $mtEventKey = Get-CcLimitEventKey $mtTask1.ThreadId $mtTask1.UnfinishedTurnId $mtTask1.LastEventTimestampUtc
+
+    $mMulti = New-DefaultMocks -ActivePct 5
+    $multiResumedIds = [Collections.Generic.List[string]]::new()
+    $rMultiOk = Invoke-AutoSwitchAndRestartCore -Apply -UnattendedAutoSwitch -AutoContinueTasks -ContinuationMode 'DesktopUiResume' -AllowMultipleTasks -MaxTasksToResume 3 -TriggerEventKey $mtEventKey -LatchFilePath (New-TempLatch) `
+        -ClockProvider $mMulti.ClockProvider -ActiveQuotaProvider $mMulti.ActiveQuotaProvider -CandidateMapProvider $mMulti.CandidateMapProvider `
+        -CodexTreeProvider $mMulti.CodexTreeProvider -ConfirmProvider $mMulti.ConfirmProvider -PreSwitchVerifyProvider $mMulti.PreSwitchVerifyProvider `
+        -SwitchInvokeProvider $mMulti.SwitchInvokeProvider -PostSwitchVerifyProvider $mMulti.PostSwitchVerifyProvider -CodexRestartProvider $mMulti.CodexRestartProvider `
+        -PreRestartTaskProvider ({ return [pscustomobject]@{ UnfinishedTasks = @($mtTask2, $mtTask1) } }.GetNewClosure()) `
+        -TaskContinuationProvider ({
+            param($tasks, $utc, $launch)
+            foreach ($tk in $tasks) { [void]$multiResumedIds.Add([string]$tk.ThreadId) }
+            return [pscustomobject]@{ Status = 'CONTINUATION_VERIFIED'; ReasonCode = 'OK'; Detail = '2/2 ok'; ResumedCount = @($tasks).Count; SessionContinuationVerified = $true }
+        }.GetNewClosure())
+    Assert-Equal $rMultiOk.Status 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' 'Multi-task DesktopUiResume resumes all unfinished tasks when TriggerEventKey matches'
+    Assert-Equal $rMultiOk.DetectedUnfinishedTaskCount 2 'Multi-task DesktopUiResume detects both tasks'
+    Assert-Equal $rMultiOk.ResumedTaskCount 2 'Multi-task DesktopUiResume resumes both tasks'
+    Assert-Equal $multiResumedIds.Count 2 'Multi-task continuation callback received both tasks'
+
+    # Exceeding MaxTasksToResume blocks safely before switching
+    $mTooMany = New-DefaultMocks -ActivePct 5
+    $rTooMany = Invoke-AutoSwitchAndRestartCore -Apply -UnattendedAutoSwitch -AutoContinueTasks -ContinuationMode 'DesktopUiResume' -AllowMultipleTasks -MaxTasksToResume 3 -TriggerEventKey $mtEventKey -LatchFilePath (New-TempLatch) `
+        -ClockProvider $mTooMany.ClockProvider -ActiveQuotaProvider $mTooMany.ActiveQuotaProvider -CandidateMapProvider $mTooMany.CandidateMapProvider `
+        -CodexTreeProvider $mTooMany.CodexTreeProvider -ConfirmProvider $mTooMany.ConfirmProvider -PreSwitchVerifyProvider $mTooMany.PreSwitchVerifyProvider `
+        -SwitchInvokeProvider $mTooMany.SwitchInvokeProvider -PostSwitchVerifyProvider $mTooMany.PostSwitchVerifyProvider -CodexRestartProvider $mTooMany.CodexRestartProvider `
+        -PreRestartTaskProvider ({ return [pscustomobject]@{ UnfinishedTasks = @($mtTask1, $mtTask2, $mtTask3, $mtTask4) } }.GetNewClosure())
+    Assert-Equal $rTooMany.Status 'BLOCKED' 'Multi-task count > MaxTasksToResume blocks safely'
+    Assert-Equal $rTooMany.ReasonCode 'TOO_MANY_UNFINISHED_TASKS' 'Multi-task overflow reason code'
+    Assert-Equal $mTooMany.State.SwitchCalls 0 'No switch invoked on TOO_MANY_UNFINISHED_TASKS'
+
+    # Late appearing unpinned 3rd task after initial 2-task pin still fails closed at Step 6
+    $mLate3 = New-DefaultMocks -ActivePct 5
+    $late3Scan = @{ N = 0 }
+    $rLate3 = Invoke-AutoSwitchAndRestartCore -Apply -UnattendedAutoSwitch -AutoContinueTasks -ContinuationMode 'DesktopUiResume' -AllowMultipleTasks -MaxTasksToResume 3 -TriggerEventKey $mtEventKey -LatchFilePath (New-TempLatch) `
+        -ClockProvider $mLate3.ClockProvider -ActiveQuotaProvider $mLate3.ActiveQuotaProvider -CandidateMapProvider $mLate3.CandidateMapProvider `
+        -CodexTreeProvider $mLate3.CodexTreeProvider -ConfirmProvider $mLate3.ConfirmProvider -PreSwitchVerifyProvider $mLate3.PreSwitchVerifyProvider `
+        -SwitchInvokeProvider $mLate3.SwitchInvokeProvider -PostSwitchVerifyProvider $mLate3.PostSwitchVerifyProvider -CodexRestartProvider $mLate3.CodexRestartProvider `
+        -PreRestartTaskProvider ({
+            $late3Scan.N++
+            $arr = if ($late3Scan.N -ge 2) { @($mtTask1, $mtTask2, $mtTask3) } else { @($mtTask1, $mtTask2) }
+            return [pscustomobject]@{ UnfinishedTasks = $arr }
+        }.GetNewClosure())
+    Assert-Equal $rLate3.ReasonCode 'OTHER_ACTIVE_TASK' 'Late unpinned 3rd task before switch still caught by Assert-CcNoOtherWork'
+    Assert-Equal $mLate3.State.SwitchCalls 0 'No switch when late unpinned 3rd task appears before Step 7'
+
     Write-Output "ALL $($script:PassedAssertions) AUTO-SWITCH-AND-RESTART PIPELINE OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CC SWITCH OR CODEX TOUCHED)."
     exit 0
 } finally {

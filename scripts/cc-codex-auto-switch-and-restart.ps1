@@ -49,6 +49,8 @@ param(
     [int]$TaskLookbackMinutes = 60,
     [switch]$IncludeAbortedTasks,
     [switch]$AllowMultipleTasks,
+    [ValidateRange(1, 5)]
+    [int]$MaxTasksToResume = 3,
     [ValidateSet('Block', 'ResumeLatest', 'SwitchOnly')]
     [string]$MultiTaskPolicy = 'Block',
     [switch]$WaitForTaskCompletion,
@@ -798,6 +800,8 @@ function Invoke-AutoSwitchAndRestartCore {
         [string]$QuotaThresholdOperator = 'LessThan',
         [string]$TriggerEventKey = '',
         [switch]$AllowMultipleTasks,
+        [ValidateRange(1, 5)]
+        [int]$MaxTasksToResume = 3,
         [ValidateSet('Block', 'ResumeLatest', 'SwitchOnly')]
         [string]$MultiTaskPolicy = 'Block',
         [ValidateRange(30,3600)][int]$WatcherCooldownSeconds = 180,
@@ -986,20 +990,37 @@ function Invoke-AutoSwitchAndRestartCore {
             $allTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider $targetKey)
             $selected = $allTasks
             if ($AutoContinueTasks) {
+                $allowMultiDesktop = $AllowMultipleTasks -and ($ContinuationMode -ceq 'DesktopUiResume')
                 if ($targetKey) {
                     if ($targetKey -cmatch '^QT\.' -and (-not $usageLimitOverrideActive) -and $allTasks.Count -eq 0) {
                         $selected = @()
                     } else {
-                        $selected = @($allTasks | Where-Object {
+                        $matchedKey = @($allTasks | Where-Object {
                             Test-CcTaskEvent $_ $targetKey $quotaAt $lastSwitch $activeCheck.ActiveAccountSha256Prefix
                         })
-                        if ($selected.Count -ne 1) {
-                            return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_TARGET_UNPROVEN -Detail 'No unique original event target.'
+                        if ($allowMultiDesktop) {
+                            if ($matchedKey.Count -lt 1) {
+                                return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_TARGET_UNPROVEN -Detail 'No unique original event target.'
+                            }
+                            if ($allTasks.Count -gt $MaxTasksToResume) {
+                                return New-PipelineResult -Status BLOCKED -ReasonCode TOO_MANY_UNFINISHED_TASKS -Detail ("Found $($allTasks.Count) unfinished tasks which exceeds MaxTasksToResume=$MaxTasksToResume.")
+                            }
+                            $selected = @($allTasks)
+                        } else {
+                            if ($matchedKey.Count -ne 1) {
+                                return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_TARGET_UNPROVEN -Detail 'No unique original event target.'
+                            }
+                            $selected = $matchedKey
                         }
                     }
                 } elseif ($MultiTaskPolicy -ceq 'ResumeLatest' -and $allTasks.Count -gt 0) {
                     # Older running watchers have no source binding for threshold notifications.
                     return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_IDENTITY_REQUIRED -Detail 'Legacy caller did not bind the event. No latest-task fallback.'
+                } elseif ($allowMultiDesktop) {
+                    if ($allTasks.Count -gt $MaxTasksToResume) {
+                        return New-PipelineResult -Status BLOCKED -ReasonCode TOO_MANY_UNFINISHED_TASKS -Detail ("Found $($allTasks.Count) unfinished tasks which exceeds MaxTasksToResume=$MaxTasksToResume.")
+                    }
+                    $selected = @($allTasks)
                 } elseif ($allTasks.Count -gt 1 -and (!$AllowMultipleTasks -or $UnattendedAutoSwitch)) {
                     if ($MultiTaskPolicy -ceq 'SwitchOnly') { $skipContinuation = $true; $selected = @() }
                     else {
@@ -1208,7 +1229,10 @@ function Invoke-AutoSwitchAndRestartCore {
             $currentTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider $targetKey)
             if ($AutoContinueTasks) {
                 $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation -ExpectedAccount $activeCheck.ActiveAccountSha256Prefix)
-                if (!$SkipRestart) { Assert-CcContinuationReady $ContinuationCheckProvider $preRestartTasks }
+                if (!$SkipRestart) {
+                    Assert-CcNoOtherWork $preRestartTasks $currentTasks
+                    Assert-CcContinuationReady $ContinuationCheckProvider $preRestartTasks
+                }
             } elseif (!$SkipRestart) {
                 Assert-CcNoOtherWork @() $currentTasks
                 Assert-CcContinuationReady $ContinuationCheckProvider @()
@@ -2186,7 +2210,7 @@ try {
         # Step 10C: Relaunch OpenAI.Codex Desktop cleanly
         # Deep links are navigation hints only. The UI sender must independently prove thread identity.
         $launchedViaDeepLink = $false
-        if ($AutoContinueTasks -and $ContinuationMode -ceq 'DesktopUiResume' -and @($preTasksForEarlyResume).Count -eq 1) {
+        if ($AutoContinueTasks -and $ContinuationMode -ceq 'DesktopUiResume' -and @($preTasksForEarlyResume).Count -ge 1) {
             $firstTid = [string](@($preTasksForEarlyResume)[0].ThreadId)
             $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\chatgpt-desktop.exe'
             if ($firstTid -cmatch '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' -and (Test-Path -LiteralPath $aliasPath -PathType Leaf)) {
@@ -2290,18 +2314,22 @@ try {
         $fnState = $liveStateFn
         $wtFlg   = $waitTaskFlg
         $rsFlg   = $restoreFlg
+        $seqState = @{ Index = 0 }
         return Invoke-CodexTaskContinuationCore `
             -PreRestartTasks $tasks `
             -RestartCompletedAtUtc $rdUtc `
             -ResumeTasks:$AutoContinueTasks `
             -ContinuationMode $ContinuationMode `
             -AllowMultipleTasks:$AllowMultipleTasks `
+            -MaxTasksToResume $MaxTasksToResume `
             -ContinuationPrompt $ContinuationPrompt `
             -ReceiptRoot (Join-Path $PSScriptRoot '.cc-turn-receipts') `
             -RolloutStateProvider ({ param($p) & $fnState -FilePath $p }.GetNewClosure()) `
             -ResumeExecutor ({
                 param($t, $m, $pr)
-                & $fnExec -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $rdUtc -WaitForCompletion:$wtFlg -RestoreWindowIfMinimized:$rsFlg -DesktopLaunch $launchCopy -HeadlessExecOnly -WriterState $writerCopy
+                $inWinNav = ($seqState.Index -gt 0) -or ($null -ne $launchCopy -and $launchCopy.PSObject.Properties['ThreadId'] -and [string]$launchCopy.ThreadId -ine [string]$t.ThreadId)
+                $seqState.Index++
+                & $fnExec -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $rdUtc -WaitForCompletion:$wtFlg -RestoreWindowIfMinimized:$rsFlg -DesktopLaunch $launchCopy -NavigateWithinWindow:$inWinNav -HeadlessExecOnly -WriterState $writerCopy
             }.GetNewClosure())
     }
 
@@ -2313,6 +2341,7 @@ try {
         -QuotaThresholdOperator $QuotaThresholdOperator `
         -TriggerEventKey $TriggerEventKey `
         -AllowMultipleTasks:$AllowMultipleTasks `
+        -MaxTasksToResume $MaxTasksToResume `
         -MultiTaskPolicy $MultiTaskPolicy `
         -WatcherCooldownSeconds $WatcherCooldownSeconds `
         -BypassQuotaGateOnRecentUsageLimit:$BypassQuotaGateOnRecentUsageLimit `

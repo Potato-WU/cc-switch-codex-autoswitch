@@ -313,9 +313,11 @@ $S_LBL_MODE    = ConvertFrom-CodePoints @(0x4EFB,0x52A1,0x63A5,0x7EED,0x6A21,0x5
 $S_MODE_UI = ConvertFrom-CodePoints @(0x684C,0x9762,0x7AEF,0x539F,0x751F,0x63A5,0x7EED,0xFF08,0x9700,0x9A8C,0x8BC1,0x4F1A,0x8BDD,0x0020,0x0049,0x0044,0xFF09)
 $S_MODE_CLI = ConvertFrom-CodePoints @(0x540E,0x53F0,0x0020,0x0043,0x004C,0x0049,0x0020,0x63A5,0x7EED,0xFF08,0x53EA,0x8BFB,0xFF0C,0x9000,0x51FA,0x540E,0x91CD,0x542F,0x684C,0x9762,0x7AEF,0xFF09)
 $S_MODE_NONE   = ConvertFrom-CodePoints @(0x4EC5,0x5207,0x53F7,0x91CD,0x542F,0xFF08,0x4E0D,0x81EA,0x52A8,0x53D1,0x9001,0x63A5,0x7EED,0xFF09)
-$S_CHK_ABORT = ConvertFrom-CodePoints @(0x540C,0x65F6,0x63A5,0x7EED,0x53EF,0x6062,0x590D,0x7684,0x5F02,0x5E38,0x4E2D,0x65AD,0x4EFB,0x52A1)
-$S_CHK_RESTORE = ConvertFrom-CodePoints @(0x7A97,0x53E3,0x6700,0x5C0F,0x5316,0x65F6,0x81EA,0x52A8,0x6062,0x590D)
-$S_LBL_COOL    = ConvertFrom-CodePoints @(0x5B9E,0x65F6,0x76D1,0x542C,0x51B7,0x5374,0xFF08,0x79D2,0xFF0C,0x0033,0x0030,0x002D,0x0033,0x0036,0x0030,0x0030,0xFF09)
+$S_CHK_ABORT    = ConvertFrom-CodePoints @(0x540C,0x65F6,0x63A5,0x7EED,0x53EF,0x6062,0x590D,0x7684,0x5F02,0x5E38,0x4E2D,0x65AD,0x4EFB,0x52A1)
+$S_CHK_RESTORE  = ConvertFrom-CodePoints @(0x7A97,0x53E3,0x6700,0x5C0F,0x5316,0x65F6,0x81EA,0x52A8,0x6062,0x590D)
+$S_CHK_MULTI    = ConvertFrom-CodePoints @(0x540C,0x65F6,0x63A5,0x7EED,0x591A,0x4E2A,0x672A,0x5B8C,0x6210,0x4EFB,0x52A1)
+$S_LBL_MAXTASKS = ConvertFrom-CodePoints @(0x6700,0x591A,0x63A5,0x7EED,0x6570,0xFF08,0x0031,0x002D,0x0035,0xFF09)
+$S_LBL_COOL     = ConvertFrom-CodePoints @(0x5B9E,0x65F6,0x76D1,0x542C,0x51B7,0x5374,0xFF08,0x79D2,0xFF0C,0x0033,0x0030,0x002D,0x0033,0x0036,0x0030,0x0030,0xFF09)
 $S_BTN_SAVE    = ConvertFrom-CodePoints @(0x4FDD,0x5B58,0x914D,0x7F6E)
 
 $S_GRP_WATCH   = ConvertFrom-CodePoints @(0x0032,0x002E,0x0020,0x5B9E,0x65F6,0x79D2,0x7EA7,0x76D1,0x542C,0xFF08,0x65B9,0x6848,0x0042,0xFF0C,0x4E8B,0x4EF6,0x9A71,0x52A8,0x96F6,0x8F6E,0x8BE2,0xFF09)
@@ -337,7 +339,7 @@ $S_ERR         = ConvertFrom-CodePoints @(0x64CD,0x4F5C,0x5931,0x8D25)
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "$S_TITLE [$TaskName]"
-$form.ClientSize = New-Object System.Drawing.Size(660, 690)
+$form.ClientSize = New-Object System.Drawing.Size(660, 718)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -346,7 +348,7 @@ $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 # --- Group 1: Threshold & Continuation Rules ---
 $grp1 = New-Object System.Windows.Forms.GroupBox
 $grp1.Text = $S_GRP_RULE
-$grp1.SetBounds(16, 12, 628, 190)
+$grp1.SetBounds(16, 12, 628, 218)
 $form.Controls.Add($grp1)
 
 $lblThresh = New-Object System.Windows.Forms.Label
@@ -407,19 +409,33 @@ $txtCool = New-Object System.Windows.Forms.TextBox
 $txtCool.SetBounds(530, 122, 80, 24)
 $grp1.Controls.Add($txtCool)
 
+$chkMulti = New-Object System.Windows.Forms.CheckBox
+$chkMulti.Text = $S_CHK_MULTI
+$chkMulti.SetBounds(14, 150, 310, 24)
+$grp1.Controls.Add($chkMulti)
+
+$lblMaxTasks = New-Object System.Windows.Forms.Label
+$lblMaxTasks.Text = $S_LBL_MAXTASKS
+$lblMaxTasks.SetBounds(330, 153, 195, 22)
+$grp1.Controls.Add($lblMaxTasks)
+
+$txtMaxTasks = New-Object System.Windows.Forms.TextBox
+$txtMaxTasks.SetBounds(530, 150, 80, 24)
+$grp1.Controls.Add($txtMaxTasks)
+
 $btnSave = New-Object System.Windows.Forms.Button
 $btnSave.Text = $S_BTN_SAVE
-$btnSave.SetBounds(470, 152, 140, 28)
+$btnSave.SetBounds(470, 180, 140, 28)
 $grp1.Controls.Add($btnSave)
 
 $lblCfgHint = New-Object System.Windows.Forms.Label
-$lblCfgHint.SetBounds(14, 156, 445, 22)
+$lblCfgHint.SetBounds(14, 184, 445, 22)
 $grp1.Controls.Add($lblCfgHint)
 
 # --- Group 2: Real-Time Watcher ---
 $grp2 = New-Object System.Windows.Forms.GroupBox
 $grp2.Text = $S_GRP_WATCH
-$grp2.SetBounds(16, 212, 628, 92)
+$grp2.SetBounds(16, 240, 628, 92)
 $form.Controls.Add($grp2)
 
 $btnWStart = New-Object System.Windows.Forms.Button
@@ -439,7 +455,7 @@ $grp2.Controls.Add($lblWStatus)
 # --- Group 3: Scheduled Fallback ---
 $grp3 = New-Object System.Windows.Forms.GroupBox
 $grp3.Text = $S_GRP_SCHED
-$grp3.SetBounds(16, 314, 628, 156)
+$grp3.SetBounds(16, 342, 628, 156)
 $form.Controls.Add($grp3)
 
 $lblFirst = New-Object System.Windows.Forms.Label
@@ -505,7 +521,7 @@ $grp3.Controls.Add($lblSStatus)
 # --- Group 4: Safety Latch & Log Tail ---
 $grp4 = New-Object System.Windows.Forms.GroupBox
 $grp4.Text = $S_GRP_STATE
-$grp4.SetBounds(16, 480, 628, 198)
+$grp4.SetBounds(16, 508, 628, 198)
 $form.Controls.Add($grp4)
 
 $lblLatch = New-Object System.Windows.Forms.Label
@@ -548,15 +564,18 @@ function Load-UiFromConfig {
     $chkUl.Checked      = [bool]$c.TriggerOnUsageLimitError
     $chkAbort.Checked   = [bool]$c.IncludeAbortedTasks
     $chkRestore.Checked = [bool]$c.RestoreWindowIfMinimized
+    $chkMulti.Checked   = [bool]$c.AllowMultipleTasks
+    $txtMaxTasks.Text   = [string]$c.MaxTasksToResume
     $txtCool.Text       = [string]$c.WatcherCooldownSeconds
     $txtIntv.Text       = [string]$c.ScheduleIntervalMinutes
     $lblCfgHint.Text    = "Config: $(Split-Path -Leaf $ConfigPath)"
 }
 
 function Save-ConfigFromUi {
-    $thresh = Parse-StrictIntInRange -RawValue $txtThresh.Text -MinValue 1 -MaxValue 99 -FieldName 'QuotaThresholdPercent'
-    $cool   = Parse-StrictIntInRange -RawValue $txtCool.Text   -MinValue 30 -MaxValue 3600 -FieldName 'WatcherCooldownSeconds'
-    $intv   = Parse-StrictIntInRange -RawValue $txtIntv.Text   -MinValue 1 -MaxValue 10080 -FieldName 'ScheduleIntervalMinutes'
+    $thresh   = Parse-StrictIntInRange -RawValue $txtThresh.Text   -MinValue 1 -MaxValue 99    -FieldName 'QuotaThresholdPercent'
+    $maxTasks = Parse-StrictIntInRange -RawValue $txtMaxTasks.Text -MinValue 1 -MaxValue 5     -FieldName 'MaxTasksToResume'
+    $cool     = Parse-StrictIntInRange -RawValue $txtCool.Text     -MinValue 30 -MaxValue 3600 -FieldName 'WatcherCooldownSeconds'
+    $intv     = Parse-StrictIntInRange -RawValue $txtIntv.Text     -MinValue 1 -MaxValue 10080 -FieldName 'ScheduleIntervalMinutes'
     if ($cmbOp.SelectedIndex -notin @(0,1) -or $cmbMode.SelectedIndex -notin @(0,1,2)) { throw 'INVALID_SELECTION' }
     $op = if ($cmbOp.SelectedIndex -eq 0) { 'LessThanOrEqual' } else { 'LessThan' }
     $mode   = switch ($cmbMode.SelectedIndex) {
@@ -571,6 +590,8 @@ function Save-ConfigFromUi {
         QuotaThresholdOperator   = $op
         TriggerOnUsageLimitError = [bool]$chkUl.Checked
         ContinuationMode         = $mode
+        AllowMultipleTasks       = [bool]$chkMulti.Checked
+        MaxTasksToResume         = $maxTasks
         IncludeAbortedTasks      = [bool]$chkAbort.Checked
         RestoreWindowIfMinimized = [bool]$chkRestore.Checked
         TaskLookbackMinutes      = [int]$cur.TaskLookbackMinutes
@@ -630,9 +651,9 @@ $btnSave.Add_Click({
     try {
         $saved = Save-ConfigFromUi
         $opSym = if ($saved.QuotaThresholdOperator -ceq 'LessThanOrEqual') { '<=' } else { '<' }
-        Write-CcRotatedLog -LogPath $LogPath -Tag 'CONFIG_SAVED' -Message ("threshold=$opSym $($saved.QuotaThresholdPercent)% mode=$($saved.ContinuationMode) cooldown=$($saved.WatcherCooldownSeconds)s interval=$($saved.ScheduleIntervalMinutes)m") -MaxLogBytes $saved.MaxLogBytes
+        Write-CcRotatedLog -LogPath $LogPath -Tag 'CONFIG_SAVED' -Message ("threshold=$opSym $($saved.QuotaThresholdPercent)% mode=$($saved.ContinuationMode) multi=$($saved.AllowMultipleTasks)/$($saved.MaxTasksToResume) cooldown=$($saved.WatcherCooldownSeconds)s interval=$($saved.ScheduleIntervalMinutes)m") -MaxLogBytes $saved.MaxLogBytes
         Refresh-AllStatus
-        [void][System.Windows.Forms.MessageBox]::Show("Saved: $opSym $($saved.QuotaThresholdPercent)%, mode=$($saved.ContinuationMode), cooldown=$($saved.WatcherCooldownSeconds)s.", $S_OK)
+        [void][System.Windows.Forms.MessageBox]::Show("Saved: $opSym $($saved.QuotaThresholdPercent)%, mode=$($saved.ContinuationMode), multi=$($saved.AllowMultipleTasks) (max=$($saved.MaxTasksToResume)), cooldown=$($saved.WatcherCooldownSeconds)s.", $S_OK)
     } catch {
         [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, $S_ERR)
     }

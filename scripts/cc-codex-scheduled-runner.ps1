@@ -44,7 +44,12 @@ if ([bool]$cfg.TriggerOnUsageLimitError) {
     $pArgs += '-BypassQuotaGateOnRecentUsageLimit'
 }
 if ([string]::IsNullOrWhiteSpace($cfg.ContinuationMode) -eq $false -and [string]$cfg.ContinuationMode -cne 'DetectOnly') {
-    $pArgs += @('-AutoContinueTasks', '-ContinuationMode', ([string]$cfg.ContinuationMode), '-MultiTaskPolicy', 'Block')
+    $pArgs += @('-AutoContinueTasks', '-ContinuationMode', ([string]$cfg.ContinuationMode))
+    if ([bool]$cfg.AllowMultipleTasks -and [string]$cfg.ContinuationMode -ceq 'DesktopUiResume') {
+        $pArgs += @('-AllowMultipleTasks', '-MaxTasksToResume', ([string]$cfg.MaxTasksToResume))
+    } else {
+        $pArgs += @('-MultiTaskPolicy', 'Block')
+    }
 }
 if ([bool]$cfg.IncludeAbortedTasks)      { $pArgs += '-IncludeAbortedTasks' }
 if ([bool]$cfg.RestoreWindowIfMinimized) { $pArgs += '-RestoreWindowIfMinimized' }

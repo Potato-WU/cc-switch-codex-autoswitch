@@ -1440,6 +1440,71 @@ try {
     $paired=Get-CodexRolloutLifecycleState $fBigComplete
     Assert-Equal $paired.LastStartedTurnId 'turn-big-new' 'Completed turn reads beyond first small tail for start evidence'
 
+    # Test-CcEffectiveThreadNavVerified: initial launch thread vs verified in-window multi-task navigation
+    $navTid1 = '11111111-1111-4111-8111-111111111111'
+    $navTid2 = '22222222-2222-4222-8222-222222222222'
+    $navCmd  = '"C:\Users\fake\AppData\Local\Microsoft\WindowsApps\chatgpt-desktop.exe" --single-argument codex://threads/' + $navTid1
+    $navLaunch = [pscustomobject]@{ ThreadId = $navTid1; RootPid = 1234; CreatedUtc = [datetime]::UtcNow.AddSeconds(-5) }
+    Assert-True (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid1 -DesktopLaunch $navLaunch) 'Launch thread verified via root cmdline'
+    Assert-True (-not (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid2 -DesktopLaunch $navLaunch)) 'Different thread fails without NavigateWithinWindow'
+    Assert-True (-not (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid2 -DesktopLaunch $navLaunch -NavigateWithinWindow)) 'NavigateWithinWindow requires InWindowNavDispatched'
+    Assert-True (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid2 -DesktopLaunch $navLaunch -NavigateWithinWindow -InWindowNavDispatched) 'Dispatched in-window navigation verifies 2nd thread when root launch matches tid1'
+    Assert-True (-not (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid1 -DesktopLaunch $navLaunch -NavigateWithinWindow -InWindowNavDispatched)) 'In-window mode rejects navigating back onto launch threadId itself'
+    Assert-True (-not (Test-CcEffectiveThreadNavVerified -RootCommandLine 'C:\app\ChatGPT.exe' -ThreadId $navTid2 -DesktopLaunch $navLaunch -NavigateWithinWindow -InWindowNavDispatched)) 'In-window navigation rejects when root cmdline lacked original deep link'
+
+    # Multi-task DesktopUiResume partial vs full verification & independent per-turn receipts
+    $mtFile1 = Join-Path $tempRoot 'mt_r1.jsonl'
+    $mtFile2 = Join-Path $tempRoot 'mt_r2.jsonl'
+    $mtT1 = [pscustomobject]@{
+        ThreadId=$navTid1; CwdLeaf='proj1'; RolloutPath=$mtFile1; Originator='Codex Desktop'; State='IN_PROGRESS'
+        UnfinishedTurnId='turn-mt-1'; LastStartedTurnId='turn-mt-1'; LastStartedTsUtc=$restartUtc.AddSeconds(-10)
+        LastCompletedTurnId=''; LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(-10); FileLength=100L
+    }
+    $mtT2 = [pscustomobject]@{
+        ThreadId=$navTid2; CwdLeaf='proj2'; RolloutPath=$mtFile2; Originator='Codex Desktop'; State='IN_PROGRESS'
+        UnfinishedTurnId='turn-mt-2'; LastStartedTurnId='turn-mt-2'; LastStartedTsUtc=$restartUtc.AddSeconds(-8)
+        LastCompletedTurnId=''; LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(-8); FileLength=100L
+    }
+    $mtCalls = @{ ($mtFile1)=0; ($mtFile2)=0 }
+    $mtRcptDir = Join-Path $tempRoot 'mt-receipts'
+    $mtFull = Invoke-CodexTaskContinuationCore -PreRestartTasks @($mtT1, $mtT2) -RestartCompletedAtUtc $restartUtc `
+        -ResumeTasks -ContinuationMode 'DesktopUiResume' -AllowMultipleTasks -MaxTasksToResume 3 -ReceiptRoot $mtRcptDir `
+        -RolloutStateProvider ({
+            param($p)
+            $mtCalls[$p]++
+            $base = if ($p -eq $mtFile1) { $mtT1 } else { $mtT2 }
+            if ($mtCalls[$p] -eq 1) { return $base }
+            $newTid = if ($p -eq $mtFile1) { 'new-turn-1' } else { 'new-turn-2' }
+            return [pscustomobject]@{
+                ThreadId=$base.ThreadId; RolloutPath=$base.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'
+                UnfinishedTurnId=$newTid; LastStartedTurnId=$newTid; LastStartedTsUtc=$restartUtc.AddSeconds(2)
+                LastCompletedTurnId=''; LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(2)
+                FileLength=250L; LastTurnAbortedError=''
+            }
+        }.GetNewClosure()) `
+        -ResumeExecutor ({ param($t,$m,$pr) return [pscustomobject]@{ InvokedOk=$true; NewTurnId=$(if($t.ThreadId -eq $navTid1){'new-turn-1'}else{'new-turn-2'}); ReasonCode='OK' } }.GetNewClosure())
+    Assert-True $mtFull.SessionContinuationVerified 'Multi-task DesktopUiResume 2/2 verified'
+    Assert-Equal $mtFull.ResumedCount 2 'Multi-task DesktopUiResume reports ResumedCount=2'
+    Assert-Equal @(Get-ChildItem -LiteralPath $mtRcptDir -File).Count 2 'Creates 2 independent per-turn receipts'
+
+    $mtPartCalls = @{ ($mtFile1)=0; ($mtFile2)=0 }
+    $mtPart = Invoke-CodexTaskContinuationCore -PreRestartTasks @($mtT1, $mtT2) -RestartCompletedAtUtc $restartUtc `
+        -ResumeTasks -ContinuationMode 'DesktopUiResume' -AllowMultipleTasks -MaxTasksToResume 3 `
+        -RolloutStateProvider ({
+            param($p)
+            $mtPartCalls[$p]++
+            $base = if ($p -eq $mtFile1) { $mtT1 } else { $mtT2 }
+            if ($mtPartCalls[$p] -eq 1 -or $p -eq $mtFile2) { return $base }
+            return [pscustomobject]@{
+                ThreadId=$base.ThreadId; RolloutPath=$base.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'
+                UnfinishedTurnId='new-turn-1'; LastStartedTurnId='new-turn-1'; LastStartedTsUtc=$restartUtc.AddSeconds(2)
+                LastCompletedTurnId=''; LastCompletedTsUtc=$null; LastEventTimestampUtc=$restartUtc.AddSeconds(2)
+                FileLength=250L; LastTurnAbortedError=''
+            }
+        }.GetNewClosure()) `
+        -ResumeExecutor ({ param($t,$m,$pr) if($t.ThreadId -eq $navTid2){ return [pscustomobject]@{ InvokedOk=$false; ReasonCode='DESKTOP_TITLE_AMBIGUOUS'; Detail='ambig' } }; return [pscustomobject]@{ InvokedOk=$true; NewTurnId='new-turn-1'; ReasonCode='OK' } }.GetNewClosure())
+    Assert-True ((-not $mtPart.SessionContinuationVerified) -and $mtPart.ResumedCount -eq 1 -and $mtPart.ReasonCode -ceq 'DESKTOP_TITLE_AMBIGUOUS') 'Partial multi-task reports 1/2 resumed cleanly without losing failure reason'
+
     Write-Output "ALL $($script:PassedAssertions) STAGE-3 TASK CONTINUATION OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CODEX SESSIONS TOUCHED)."
     exit 0
 } finally {

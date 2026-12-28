@@ -1229,6 +1229,24 @@ function Test-CcLaunchContinuity($Launch,[string]$ThreadId,[int]$RootPid,[dateti
         $CreatedUtc -le $NowUtc -and $age -ge 0 -and $age -le $MaxAgeSec -and $inputOk)
 }
 
+function Test-CcEffectiveThreadNavVerified {
+    param(
+        [AllowNull()][string]$RootCommandLine = '',
+        [Parameter(Mandatory = $true)][string]$ThreadId,
+        [AllowNull()]$DesktopLaunch = $null,
+        [switch]$NavigateWithinWindow,
+        [switch]$InWindowNavDispatched
+    )
+    if ($null -eq $DesktopLaunch -or !(Test-CcThreadId $ThreadId)) { return $false }
+    if (-not $NavigateWithinWindow) {
+        return (Test-CcRootCmdMatchesThreadDeepLink -RootCommandLine $RootCommandLine -ThreadId $ThreadId)
+    }
+    if (-not $InWindowNavDispatched) { return $false }
+    if (!$DesktopLaunch.PSObject.Properties['ThreadId'] -or !(Test-CcThreadId ([string]$DesktopLaunch.ThreadId))) { return $false }
+    if ([string]::Equals([string]$DesktopLaunch.ThreadId, $ThreadId, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return (Test-CcRootCmdMatchesThreadDeepLink -RootCommandLine $RootCommandLine -ThreadId ([string]$DesktopLaunch.ThreadId))
+}
+
 function Resolve-CcScopedInputStamp {
     param(
         [long]$BaselineTick,
@@ -1836,7 +1854,8 @@ function Invoke-LiveCodexDesktopUiResume {
         [int]$VerifyStartTimeoutSec = 30,
         [int]$MaxContinueAttempts = 5,
         [switch]$RestoreWindowIfMinimized,
-        [AllowNull()]$DesktopLaunch = $null
+        [AllowNull()]$DesktopLaunch = $null,
+        [switch]$NavigateWithinWindow
     )
 
     Ensure-CodexDesktopUiWin32Helper
@@ -1893,8 +1912,8 @@ function Invoke-LiveCodexDesktopUiResume {
         return [pscustomobject]@{ InvokedOk = $false; Detail = 'DESKTOP_UI_UNAVAILABLE:Could not locate unique OpenAI.Codex Chrome_RenderWidgetHostHWND within 25s.' }
     }
 
-    # 2. Wake Chromium UIA tree (do NOT spawn a second instance via codex:// if Desktop is already open;
-    #    Step 10C launches Desktop directly onto codex://threads/<ThreadId> when restarting!)
+    # 2. Wake Chromium UIA tree (Step 10C launches Desktop onto codex://threads/<tid1>;
+    #    subsequent multi-task threads navigate inside that verified single root window).
     [CcCodexDesktopUi.Win32]::WakeChromiumAccessibility($renderHwnd)
     $threadId = [string]$Task.ThreadId
 
@@ -1906,9 +1925,46 @@ function Invoke-LiveCodexDesktopUiResume {
     $zhSendBtn     = -join @([char]0x53D1, [char]0x9001)
     $zhChatToolbar = -join @([char]0x804A, [char]0x5929, [char]0x5DE5, [char]0x5177, [char]0x680F)
 
-    $deepLinkVerified = Test-CcRootCmdMatchesThreadDeepLink -RootCommandLine $rootCmdLine -ThreadId $threadId
-    # The compatibility path is available only to the caller that just relaunched this exact process.
-    $deepLinkVerified = $deepLinkVerified -and $null -ne $DesktopLaunch
+    $inWindowNavDispatched = $false
+    if ($NavigateWithinWindow) {
+        if ($null -eq $DesktopLaunch -or [int]$DesktopLaunch.RootPid -ne $rPid -or [datetime]$DesktopLaunch.CreatedUtc -ne $rootCreated) {
+            return [pscustomobject]@{ InvokedOk=$false; ReasonCode='DESKTOP_IDENTITY_CHANGED'; Detail='Root desktop identity changed before multi-task navigation.' }
+        }
+        $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\chatgpt-desktop.exe'
+        if (-not (Test-Path -LiteralPath $aliasPath -PathType Leaf)) {
+            return [pscustomobject]@{ InvokedOk=$false; ReasonCode='DESKTOP_UI_UNAVAILABLE'; Detail='chatgpt-desktop.exe alias unavailable for multi-task navigation.' }
+        }
+        Start-Process -FilePath $aliasPath -ArgumentList @('--single-argument', ('codex://threads/' + $threadId))
+        $inWindowNavDispatched = $true
+        $navDeadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $navDeadline) {
+            Start-Sleep -Milliseconds 500
+            $curWins = [CcCodexDesktopUi.Win32]::GetTopChromeWindowsForPid($rPid).ToArray()
+            if ($curWins.Length -ne 1 -or $curWins[0] -ne $rootHwnd -or [CcCodexDesktopUi.Win32]::IsIconic($rootHwnd)) { break }
+            [CcCodexDesktopUi.Win32]::WakeChromiumAccessibility($renderHwnd)
+            $navEl = [System.Windows.Automation.AutomationElement]::FromHandle($renderHwnd)
+            if ($null -ne $navEl) {
+                $navTb = $navEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $zhChatToolbar)))
+                if ($null -eq $navTb) {
+                    $navTb = $navEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ToolBar)))
+                }
+                if ($null -ne $navTb) {
+                    $navBtn = $navTb.FindFirst([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
+                    if ($null -ne $navBtn -and (Test-DesktopThreadTitleMatches -ExpectedTitle $expectedTitle -ActualTitle ([string]$navBtn.Current.Name))) {
+                        break
+                    }
+                }
+            }
+        }
+        [CcCodexDesktopUi.Win32]::WakeChromiumAccessibility($renderHwnd)
+    }
+
+    $deepLinkVerified = Test-CcEffectiveThreadNavVerified `
+        -RootCommandLine $rootCmdLine `
+        -ThreadId $threadId `
+        -DesktopLaunch $DesktopLaunch `
+        -NavigateWithinWindow:$NavigateWithinWindow `
+        -InWindowNavDispatched:$inWindowNavDispatched
 
     $baselineInputTick = [long]$initial.InputTick
     $stateBox = @{
@@ -2055,7 +2111,9 @@ function Invoke-LiveCodexDesktopUiResume {
             $inputSample = & $readScopedInput
             $inputChanged = $inputSample -lt 0 -or $inputSample -ne $stateBox.BaselineInputTick
             if (!$inputChanged -and $uiThreadState -ceq 'NONE' -and $stateBox.DeepLinkVerified -and $uiTitle) {
-                $launchStable = Test-CcLaunchContinuity $DesktopLaunch $threadId $stateBox.RootPid $stateBox.RootCreated $inputSample ([datetime]::UtcNow) -MaxAgeSec 120
+                $launchTid = if ($NavigateWithinWindow -and $null -ne $DesktopLaunch -and $DesktopLaunch.PSObject.Properties['ThreadId']) { [string]$DesktopLaunch.ThreadId } else { $threadId }
+                $launchMaxAge = if ($NavigateWithinWindow) { 240 } else { 120 }
+                $launchStable = Test-CcLaunchContinuity $DesktopLaunch $launchTid $stateBox.RootPid $stateBox.RootCreated $inputSample ([datetime]::UtcNow) -MaxAgeSec $launchMaxAge
                 if ($launchStable) {
                     $titlesNow = Get-CodexSessionIndexLatestTitles -CodexHome $codexHome
                     $indexAvailable = ($null -ne $titlesNow -and $titlesNow.ContainsKey($threadId))
@@ -2376,6 +2434,7 @@ function Invoke-LiveCodexResumeExecutor {
         [int]$MaxContinueAttempts = 5,
         [switch]$RestoreWindowIfMinimized,
         [AllowNull()]$DesktopLaunch = $null,
+        [switch]$NavigateWithinWindow,
         [switch]$HeadlessExecOnly,
         [switch]$InteractiveCli,
         [AllowNull()][hashtable]$WriterState = $null
@@ -2389,7 +2448,9 @@ function Invoke-LiveCodexResumeExecutor {
             -RestartCompletedAtUtc $RestartCompletedAtUtc `
             -VerifyStartTimeoutSec $VerifyStartTimeoutSec `
             -MaxContinueAttempts $MaxContinueAttempts `
-            -RestoreWindowIfMinimized:$RestoreWindowIfMinimized -DesktopLaunch $DesktopLaunch
+            -RestoreWindowIfMinimized:$RestoreWindowIfMinimized `
+            -DesktopLaunch $DesktopLaunch `
+            -NavigateWithinWindow:$NavigateWithinWindow
     }
 
     if ($Mode -cne 'ExecResume') { throw 'UNSUPPORTED_LIVE_MODE' }
@@ -2489,6 +2550,7 @@ $waitFlag    = [bool]$WaitForCompletion
 $verifySec   = [int]$VerifyStartTimeoutSec
 $restoreWin  = [bool]$RestoreWindowIfMinimized
 
+$seqStandalone = @{ Index = 0 }
 $result = Invoke-CodexTaskContinuationCore `
     -PreRestartTasks $found.UnfinishedTasks `
     -RestartCompletedAtUtc $nowUtc `
@@ -2501,7 +2563,9 @@ $result = Invoke-CodexTaskContinuationCore `
     -RolloutStateProvider ({ param($p) & $liveStateFn -FilePath $p }.GetNewClosure()) `
     -ResumeExecutor ({
         param($t, $m, $pr)
-        & $liveExecFn -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $nowUtc -WaitForCompletion:$waitFlag -VerifyStartTimeoutSec $verifySec -RestoreWindowIfMinimized:$restoreWin -InteractiveCli:$manualCli
+        $isSub = ($seqStandalone.Index -gt 0)
+        $seqStandalone.Index++
+        & $liveExecFn -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $nowUtc -WaitForCompletion:$waitFlag -VerifyStartTimeoutSec $verifySec -RestoreWindowIfMinimized:$restoreWin -NavigateWithinWindow:$isSub -InteractiveCli:$manualCli
     }.GetNewClosure())
 
 $result

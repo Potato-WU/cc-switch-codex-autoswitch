@@ -457,6 +457,44 @@ try {
     Assert-Equal (($stopErr.StoppedPids) -join ',') '1001' '5C: Stop records succeeded PID when sibling fails'
     Assert-Equal (($stopErr.FailedPids) -join ',') '1002' '5C: Stop records failed PID when StopProcessAction throws'
 
+    # Group 6: Multi-task config fields (AllowMultipleTasks / MaxTasksToResume) & legacy backward compatibility
+    Assert-True ([bool]$defCfg.AllowMultipleTasks -and $defCfg.MaxTasksToResume -eq 3) '6A: default config enables AllowMultipleTasks with MaxTasksToResume=3'
+    $legacyCfgPath = Join-Path $tempRoot 'legacy_v1_config.json'
+    [System.IO.File]::WriteAllText($legacyCfgPath, (@{
+        SchemaVersion            = 1
+        QuotaThresholdPercent    = 12
+        QuotaThresholdOperator   = 'LessThanOrEqual'
+        TriggerOnUsageLimitError = $true
+        ContinuationMode         = 'DesktopUiResume'
+        IncludeAbortedTasks      = $false
+        RestoreWindowIfMinimized = $true
+        TaskLookbackMinutes      = 60
+        WatcherEnabled           = $true
+        WatcherCooldownSeconds   = 60
+        ScheduleIntervalMinutes  = 30
+        MaxLogBytes              = 1048576
+        UpdatedAtUtc             = ''
+    } | ConvertTo-Json -Depth 4), [System.Text.Encoding]::UTF8)
+    $legLoaded = Read-CcAutoSwitchConfig -ConfigPath $legacyCfgPath -RequireExisting
+    Assert-True ([bool]$legLoaded.AllowMultipleTasks -and $legLoaded.MaxTasksToResume -eq 3) '6B: legacy v1 config without new multi-task fields still loads cleanly under -RequireExisting'
+    Assert-Throws { Parse-StrictIntInRange -RawValue '0' -MinValue 1 -MaxValue 5 -FieldName 'MaxTasksToResume' } 'VALIDATION_ERROR' '6C: MaxTasksToResume=0 rejected'
+    Assert-Throws { Parse-StrictIntInRange -RawValue '6' -MinValue 1 -MaxValue 5 -FieldName 'MaxTasksToResume' } 'VALIDATION_ERROR' '6C: MaxTasksToResume=6 rejected'
+    Assert-Throws { Test-AndNormalizeCcAutoSwitchConfig -RawConfig ([pscustomobject]@{ AllowMultipleTasks = 'true' }) } 'VALIDATION_ERROR' '6C: string boolean for AllowMultipleTasks rejected'
+    $multiCustom = Write-CcAutoSwitchConfig -ConfigPath $legacyCfgPath -Config ([pscustomobject]@{
+        QuotaThresholdPercent    = 12
+        QuotaThresholdOperator   = 'LessThanOrEqual'
+        TriggerOnUsageLimitError = $true
+        ContinuationMode         = 'DesktopUiResume'
+        AllowMultipleTasks       = $false
+        MaxTasksToResume         = 2
+        IncludeAbortedTasks      = $false
+        RestoreWindowIfMinimized = $true
+        WatcherCooldownSeconds   = 60
+        ScheduleIntervalMinutes  = 30
+        MaxLogBytes              = 1048576
+    })
+    Assert-True ((-not [bool]$multiCustom.AllowMultipleTasks) -and $multiCustom.MaxTasksToResume -eq 2) '6D: custom AllowMultipleTasks=false & MaxTasksToResume=2 persisted accurately'
+
     Write-Output "ALL $($script:PassedAssertions) SCHEME-C CONFIG + REAL-TIME WATCHER + CONTROL CENTER ASSERTIONS PASSED (ISOLATED TEST ONLY; NO REAL CC SWITCH OR PROD SCHEDULE TOUCHED)."
     exit 0
 } finally {
