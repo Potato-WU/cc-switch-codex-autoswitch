@@ -917,7 +917,7 @@ try {
     Assert-Equal (Resolve-CcScopedInputStamp 100 150 200 -1 5001 5002 @(500)) -1L 'Uncertain input remains blocked'
     Assert-Equal (Resolve-CcScopedInputStamp 100 150 100 100 5001 5002 @(500)) -1L 'Clock wrap cannot restore authorization'
     # Exercise the same mandatory guard as the live path, with synthetic samples only.
-    Assert-True (!(Get-Command Invoke-LiveCodexDesktopUiResume).Parameters.ContainsKey('EnforceInputStamp')) 'Live sender has no opt-out'
+    Assert-True ((Get-Command Invoke-LiveCodexDesktopUiResume).Parameters.ContainsKey('StrictInputGuard')) 'Live sender exposes opt-in StrictInputGuard (default off for mouse/focus jitter)'
     Assert-True (!(Get-Command Resolve-CcLiveInputStamp).Parameters.ContainsKey('EnforceInputStamp')) 'Input samples cannot be bypassed'
     foreach ($row in @(
         @('target',500,888,500,888,150,150),

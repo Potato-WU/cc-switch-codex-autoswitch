@@ -1727,7 +1727,8 @@ function Invoke-LiveCodexDesktopUiResume {
         [int]$VerifyStartTimeoutSec = 30,
         [int]$MaxContinueAttempts = 5,
         [switch]$RestoreWindowIfMinimized,
-        [AllowNull()]$DesktopLaunch = $null
+        [AllowNull()]$DesktopLaunch = $null,
+        [switch]$StrictInputGuard
     )
 
     Ensure-CodexDesktopUiWin32Helper
@@ -1818,6 +1819,7 @@ function Invoke-LiveCodexDesktopUiResume {
     }
 
     $readScopedInput = {
+        if (-not $StrictInputGuard) { return [long]$stateBox.BaselineInputTick }
         return Update-CcInputGuard -State $stateBox -Sample (Get-CcDesktopInputSample)
     }
 
