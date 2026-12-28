@@ -56,17 +56,17 @@
   3. 聚焦、草稿保护与可选严格输入戳：归一化 `\r\n` 处理空 `ProseMirror-trailingBreak`（`"\n"`）；发现任意非空草稿（含与提示词完全相同的文本）立即返回 `DESKTOP_COMPOSER_NOT_EMPTY` 中止。实时路径默认以直接 UIA 线程/侧栏/草稿/rollout 校验为判据，避免重启聚焦或正常键鼠微动引发 `DESKTOP_LAUNCH_OR_INPUT_CHANGED` 误停；同时保留 `Get-CcDesktopInputSample` / `Update-CcInputGuard` / `Resolve-CcLiveInputStamp` 及显式 `-StrictInputGuard` 开关，用于无人值守严格输入与归属粘滞拒发。
   4. 最多一次提交与闭环验证：界面尚未就绪时最多尝试 5 轮（每轮重核原轮次），且仅重试明确标记“尚未写入”的瞬态故障；调用已返回/异常/结果不确定时仅观察回执，绝不盲目重发。持续轮询原 rollout 直到观测到全新 `task_started` / `task_complete` 且 `NewTurnId != OldTurnId`，才写入回执并清除锁存，返回 `SWITCH_RESTART_AND_CONTINUATION_VERIFIED`。
 
-- **备用 CLI 对话框唤醒模式（`ExecResume`）**：默认调用 `Build-CodexInteractiveCliLaunchSpec`（按 Windows `CommandLineToArgvW` 规则严格转义参数，不使用 `cmd /c` 或 `--dangerously-bypass-approvals-and-sandbox`），优先通过 `wt.exe`（附加 `--suppressApplicationTitle` 防止 TUI 覆盖窗口标题；路径或提示词含 `;` 时回退直接控制台防分号切分）拉起前台交互式 `codex.exe resume -C <Cwd> <ThreadId> <Prompt>`，由 `Wait-CodexInteractiveCliTurnStart` 轮询 rollout 验证新 `TurnId`（细分 `CLI_DIALOG_*` 错误码直接透传至核心报告，切前由 `Test-CcConflictingCliResumeProcess` 拦截同线程或 `exec resume` 并发写入），并在桌面端重启后通过 `Show-CodexCliDialogWindow`（支持标题前缀 + `DirectConsole` PID 双重定位）重新置前该 CLI 对话框；若 CLI 启动超时/未验证，仍正常重启桌面端且不锁死安全锁存。同时保留 `-HeadlessExecOnly` 只读无头回退路径。
+- **备用 CLI 模式（`ExecResume`）**：默认自动路径使用只读可退出的 `codex.exe -a never -s read-only exec resume --skip-git-repo-check <ThreadId> -`（提示词仅走 stdin，不持有交互窗口），由 `Wait-CcReadOnlyCli` 与 `Test-CcCliRelease` 严格验证 CLI 正常退出并无其他写入进程后才恢复重启桌面端；手动独立入口保留 `-InteractiveCli`（附加 `--no-daemon`，降低共享守护进程残留锁概率），避免自动与手动模式混用。控制中心提供「强停 CLI 解锁」按钮（`Get-CcBlockingCodexCliProcesses` / `Stop-CcBlockingCodexCliProcesses`），仅针对当前会话、精确匹配进程名与创建时间的 `codex.exe ... resume ...` 进程执行确认后强停，严格隔离桌面端 `ChatGPT.exe`、`app-server` 及 `app-server-daemon`。
 
-## 3. 离线测试覆盖矩阵（共 1,270 项断言）
+## 3. 离线测试覆盖矩阵（共 1,547 项断言）
 
 所有测试仅使用临时目录、内存对象与纯虚构 `.invalid` 数据，可通过 `.\run-tests.ps1` 一键复现：
 
 | 测试套件 | 断言数 | 主要覆盖内容 |
 | --- | ---: | --- |
-| `cc-codex-scheme-c.offline.tests.ps1` | 98 | 配置严格校验与原子写、3 线程并发日志轮转与邮箱脱敏、UTF-8 跨块/截断/重写偏移校验、`TriggerEventKey` 监听器→主控契约、双信号与周额度忽略、去重/冷却/锁存/互斥、预检失败短退避与 `USAGE_LIMIT_EXCEEDED` 升级、临时目录真实 `FileSystemWatcher`、任务名与 `Principal.UserId` 归属回归 |
-| `cc-codex-auto-switch-and-restart.offline.tests.ps1` | 407 | 额度门闸、`-ForceCheck`、联动候选下限、Dry-Run 默认保护、切卡前二次进程树复查与 Snapshot 3 无导航复核、页面细分错误码、切卡失败锁存与不重启、第二来源路径核验与 5 次整树重采样、`Test-CcPredatesParent` PID 复用防误判、精确 CIM 时间戳与 `CodexPrimaryRuntime`/`conhost.exe` 身份隔离、事件源绑定与同轮次演进、0 任务安全切号重启、动态模块加载隔离、`MultiTaskPolicy` (`Block` / `ResumeLatest`)、`Test-CcConflictingCliResumeProcess` 同线程 CLI 冲突检测、`ExecResume` 失败不锁存且保持重启 |
-| `cc-codex-task-continuation.offline.tests.ps1` | 540 | 64 MiB 尾扫与有界字节读、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、最多一次提交与防重回执、双层 UIA/深链 UUID 校验、`ScrollIntoView` 揭示与可见选中行隐藏 DOM 镜像判定、`session_index.jsonl` 同名与截断标题碰撞拦截、反引号/双省略号工具栏标题兼容、ProseMirror `\r\n` 与相同草稿拒绝、`Update-CcInputGuard` / `Resolve-CcLiveInputStamp` 粘滞拒发矩阵与可选 `-StrictInputGuard` 开关、`Build-CodexInteractiveCliLaunchSpec`（含 `--suppressApplicationTitle`）/ `Wait-CodexInteractiveCliTurnStart` 交互式 CLI 唤醒、`CLI_DIALOG_*` 透传、`CliWindowTitle`/`CliProcessId` 报告传播与 `-ProcessId` 置前回退、`-HeadlessExecOnly` 保留、零隐私泄漏 |
+| `cc-codex-scheme-c.offline.tests.ps1` | 109 | 配置严格校验与原子写、3 线程并发日志轮转与邮箱脱敏、UTF-8 跨块/截断/重写偏移校验、`TriggerEventKey` 监听器→主控契约、双信号与周额度忽略、去重/冷却/锁存/互斥、预检失败短退避与 `USAGE_LIMIT_EXCEEDED` 升级、临时目录真实 `FileSystemWatcher`、任务名与 `Principal.UserId` 归属回归、控制中心「强停 CLI 解锁」PID 身份过滤与错误统计 |
+| `cc-codex-auto-switch-and-restart.offline.tests.ps1` | 542 | 额度门闸、`-ForceCheck`、联动候选下限、Dry-Run 默认保护、切卡前二次进程树复查与 Snapshot 3 无导航复核、页面细分错误码、切卡失败锁存与不重启、第二来源路径核验与 5 次整树重采样、`Test-CcPredatesParent` PID 复用防误判、精确 CIM 时间戳与 `CodexPrimaryRuntime`/`conhost.exe` 身份隔离、事件源绑定与同轮次演进、0 任务安全切号重启、动态模块加载隔离、`MultiTaskPolicy` (`Block` / `ResumeLatest`)、只读自动 CLI 退出门闸、切前/切后多任务并发阻止与同线程 CLI 冲突检测 |
+| `cc-codex-task-continuation.offline.tests.ps1` | 671 | 64 MiB 尾扫与有界字节读、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、最多一次提交与防重回执、双层 UIA/深链 UUID 校验、`ScrollIntoView` 揭示与可见选中行隐藏 DOM 镜像判定、`session_index.jsonl` 同名与截断标题碰撞拦截、反引号/双省略号工具栏标题兼容、ProseMirror `\r\n` 与相同草稿拒绝、`Update-CcInputGuard` / `Resolve-CcLiveInputStamp` 粘滞拒发矩阵与可选 `-StrictInputGuard` 开关、只读可退出自动 CLI（`Wait-CcReadOnlyCli` / `Test-CcCliRelease`）与独立 `-InteractiveCli --no-daemon` 分离、零隐私泄漏 |
 | `cc-codex-candidate-card-map.readonly.offline.tests.ps1` | 152 | 唯一匹配、全/半角原字面保留、拒绝短后缀猜测、重复与脱敏绑定拒绝、跨快照漂移检测、`0–100` 有效读数阈值联动筛选、空池单次重试、托盘恢复 HWND/PID 身份守卫与 WebView2 稳定采样、零邮箱泄漏 |
 | `cc-codex-card-switch-windowfix.probe.offline.tests.ps1` | 73 | Tauri 窗口唯一筛选（0/多窗/IPC 辅助窗/最小化/隐藏/错误页签）、恢复窗口持续 HWND/PID 校验与 Codex 卡页状态守卫 |
 

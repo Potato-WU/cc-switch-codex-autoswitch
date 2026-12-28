@@ -4,7 +4,7 @@
 # Prefer a live thread UUID. A fresh verified relaunch additionally supports an unambiguous sidebar selection.
 #   4. Detects threads whose latest lifecycle event is an open task_started (IN_PROGRESS), plus optionally
 #      turn_aborted / error (-IncludeAbortedTasks).
-# Exec continuation is restricted to read-only child execution with bounded completion.
+# Automated CLI waits for verified exit and completion. Interactive CLI is standalone only.
 # UI verification records a new turn, not proof of the signed-in account.
 #
 # Strict fail-closed boundaries:
@@ -29,6 +29,7 @@ param(
     [int]$VerifyStartTimeoutSec = 30,
     [switch]$RestoreWindowIfMinimized,
     [string]$ContinuationPrompt = '',
+    [switch]$InteractiveCli,
     [switch]$LoadFunctionsOnly
 )
 
@@ -157,6 +158,7 @@ function Get-CodexRolloutLifecycleState {
     $threadId = ''
     $originator = ''
     $cwd = ''
+    $sessionCwd = ''
     $fileLen = [long]$fi.Length
 
     $lastEventType = ''
@@ -192,6 +194,11 @@ function Get-CodexRolloutLifecycleState {
         }
         $fileLen = [long]$raw.FileLength
 
+        if ($threadId -and ($raw.FirstLine -cne $originalHeader -or $fileLen -lt $previousLength)) {
+            throw 'ROLLOUT_CHANGED_DURING_SCAN'
+        }
+        $originalHeader = $raw.FirstLine
+        $previousLength = $fileLen
         if ($threadId -eq '' -and (-not [string]::IsNullOrWhiteSpace($raw.FirstLine))) {
             try {
                 $meta = $raw.FirstLine | ConvertFrom-Json
@@ -200,12 +207,14 @@ function Get-CodexRolloutLifecycleState {
                     $pl = $meta.payload
                     if ($pl.PSObject.Properties['id'])         { $threadId   = [string]$pl.id }
                     if ($pl.PSObject.Properties['originator']) { $originator = [string]$pl.originator }
-                    if ($pl.PSObject.Properties['cwd'])        { $cwd        = [string]$pl.cwd }
+                    if ($pl.PSObject.Properties['cwd']) { $sessionCwd = [string]$pl.cwd }
                 }
             } catch {}
         }
 
         # Treat each larger tail as its own snapshot, never splice two lifecycle histories.
+        $cwd = $sessionCwd
+        $contextTurn = ''
         $sandboxType = ''
         $approvalPolicy = ''
         $lastActivityTsUtc = $null
@@ -231,12 +240,16 @@ function Get-CodexRolloutLifecycleState {
                 }
             }
 
-            if ($line.Contains('"type":"turn_context"')) {
+            if ($line -match '"type"\s*:\s*"turn_context"') {
                 try {
                     $tc = $line | ConvertFrom-Json
                     if ($tc.PSObject.Properties['type'] -and [string]$tc.type -ceq 'turn_context' -and
                         $tc.PSObject.Properties['payload'] -and $null -ne $tc.payload) {
                         $tpl = $tc.payload
+                        $contextTurn = if ($tpl.PSObject.Properties['turn_id']) { [string]$tpl.turn_id } else { $lastStartedTurnId }
+                        $cwd = if ($tpl.PSObject.Properties['cwd']) { [string]$tpl.cwd } else { $sessionCwd }
+                        $approvalPolicy = ''
+                        $sandboxType = ''
                         if ($tpl.PSObject.Properties['approval_policy'] -and $null -ne $tpl.approval_policy) {
                             $approvalPolicy = [string]$tpl.approval_policy
                         }
@@ -274,6 +287,9 @@ function Get-CodexRolloutLifecycleState {
                 $rsn   = if ($obj.payload.PSObject.Properties['reason'])  { [string]$obj.payload.reason }  else { '' }
 
                 if ($pt -ceq 'task_started') {
+                    if (!$contextTurn -or $contextTurn -cne $tid) {
+                        $sandboxType=''; $approvalPolicy=''; $cwd=$sessionCwd
+                    }
                     $lastStartedTurnId = $tid
                     $lastStartedTsUtc  = $tsUtc
                     $lastEventType     = $pt
@@ -348,9 +364,12 @@ function Get-CodexRolloutLifecycleState {
         }
 
         # The first small tail can contain task_complete but omit its task_started.
-        # Expand up to the configured maximum while the limit event lacks a trusted pair.
+        # Require enough history to pair a completed CLI turn with its start.
         if ($fileLen -le $winBytes) { break }
         if ($lastEventType -ceq 'task_complete_usage_limit' -and !$limitStartVerified) { continue }
+        if ($lastEventType -ceq 'task_complete' -and (!$lastStartedTurnId -or $lastStartedTurnId -cne $lastCompletedTurnId)) { continue }
+        if ($lastEventType -in @('task_started','task_complete_usage_limit','turn_aborted','error','task_complete_error') -and
+            (!$lastStartedTurnId -or !$contextTurn -or $contextTurn -cne $lastStartedTurnId)) { continue }
         if ($lastEventType -ne '') { break }
     }
 
@@ -380,6 +399,7 @@ function Get-CodexRolloutLifecycleState {
         $unfinishedTurnId = ''
     }
 
+    if ($unfinishedTurnId -and $contextTurn -cne $unfinishedTurnId) { $sandboxType=''; $approvalPolicy=''; $cwd=$sessionCwd }
     $cwdLeaf = if (-not [string]::IsNullOrWhiteSpace($cwd)) { Split-Path -Leaf $cwd } else { '' }
 
     return [pscustomobject]@{
@@ -447,7 +467,8 @@ function Find-InterruptedCodexDesktopTasks {
 
         if ([string]::IsNullOrWhiteSpace($st.ThreadId)) { continue }
         if (-not [string]::IsNullOrWhiteSpace($RequiredOriginator) -and $st.Originator -cne $RequiredOriginator) { continue }
-        if (-not $seenThreads.Add($st.ThreadId)) { continue }
+        # A timestamp does not disambiguate two rollout files for one thread.
+        if (-not $seenThreads.Add($st.ThreadId)) { $scanStatus='SCAN_INCOMPLETE'; continue }
 
         # Verify latest activity timestamp (not just task_started) is within lookback window
         $effectiveLatestUtc = $st.LastEventTimestampUtc
@@ -530,36 +551,22 @@ function Test-RolloutShowsNewResumedTurn {
         }
     }
 
-    $hasNewStarted = ($PostState.State -in @('IN_PROGRESS', 'COMPLETED')) -and
-        (-not [string]::IsNullOrWhiteSpace($newStartedId)) -and
-        ($oldTurnId -eq '' -or $newStartedId -cne $oldTurnId) -and
-        ($null -ne $startedAtUtc -and $startedAtUtc -ge $minTsUtc)
-
-    $hasNewCompleted = ($PostState.State -ceq 'COMPLETED') -and
-        (-not [string]::IsNullOrWhiteSpace($newCompletedId)) -and
-        ($oldTurnId -eq '' -or $newCompletedId -cne $oldTurnId) -and
-        ($null -ne $completedAtUtc -and $completedAtUtc -ge $minTsUtc)
-
-    if ($hasNewCompleted) {
-        return [pscustomobject]@{
-            Verified  = $true
-            Completed = $true
-            NewTurnId = $newCompletedId
-            Detail    = 'New turn started and completed on original ThreadId.'
-        }
+    # A completion alone may belong to work which started before the launch.
+    # The large-tail reader seeks the matching start before presenting this state.
+    $newStart = $startedAtUtc -is [datetime] -and $startedAtUtc -ge $minTsUtc -and
+        ![string]::IsNullOrWhiteSpace($newStartedId) -and $newStartedId -cne $oldTurnId
+    if ($newStart -and $PostState.State -ceq 'COMPLETED' -and $newCompletedId -ceq $newStartedId -and
+        $completedAtUtc -is [datetime] -and $completedAtUtc -ge $startedAtUtc) {
+        return [pscustomobject]@{ Verified=$true; Completed=$true; NewTurnId=$newStartedId
+            Detail='New turn started and completed on original ThreadId.' }
     }
-
-    if ($hasNewStarted) {
-        $completed = ($PostState.State -ceq 'COMPLETED') -and ($newCompletedId -ceq $newStartedId)
-        return [pscustomobject]@{
-            Verified  = $true
-            Completed = $completed
-            NewTurnId = $newStartedId
-            Detail    = if ($completed) { 'New turn started and completed on original ThreadId.' } else { 'New turn started and is actively running on original ThreadId.' }
-        }
+    if ($newStart -and $PostState.State -ceq 'IN_PROGRESS' -and
+        $PostState.UnfinishedTurnId -ceq $newStartedId -and $newCompletedId -cne $newStartedId) {
+        return [pscustomobject]@{ Verified=$true; Completed=$false; NewTurnId=$newStartedId
+            Detail='New turn started and is actively running on original ThreadId.' }
     }
-
-    return [pscustomobject]@{ Verified = $false; Completed = $false; NewTurnId = ''; Detail = 'No new post-restart task_started or task_complete turn_id observed in rollout.' }
+    return [pscustomobject]@{ Verified=$false; Completed=$false; NewTurnId=''
+        Detail='No coherent new post-restart turn observed in rollout.' }
 }
 
 function Test-CcThreadId([string]$Id) {
@@ -567,11 +574,73 @@ function Test-CcThreadId([string]$Id) {
     return ($Id.Length -eq 36 -and [guid]::TryParseExact($Id,'D',[ref]$v) -and $v -ne [guid]::Empty)
 }
 
+function Test-CcSameExecContext($Before,$After) {
+    if ($null -eq $Before -or $null -eq $After) { return $false }
+    foreach ($key in @('Cwd','SandboxType','ApprovalPolicy')) {
+        $left = $Before.PSObject.Properties[$key]
+        $right = $After.PSObject.Properties[$key]
+        if ($null -eq $left -and $null -eq $right) { continue }
+        if ($null -eq $left -or $null -eq $right -or
+            ![string]::Equals([string]$left.Value,[string]$right.Value,[StringComparison]::Ordinal)) { return $false }
+    }
+    return $true
+}
+
+function Test-CcConflictingCliResumeProcess {
+    param([AllowEmptyCollection()][object[]]$Processes=@(),[AllowEmptyCollection()][object[]]$TargetTasks=@())
+    $targets = @($TargetTasks | ForEach-Object {
+        if ($null -ne $_ -and $_.PSObject.Properties['ThreadId'] -and (Test-CcThreadId $_.ThreadId)) { [string]$_.ThreadId }
+    })
+    foreach ($p in $Processes) {
+        if ($null -eq $p -or !$p.PSObject.Properties['Name']) { return $true }
+        if ($p.Name -ine 'codex.exe') { continue }
+        if (!$p.PSObject.Properties['CommandLine'] -or [string]::IsNullOrWhiteSpace($p.CommandLine)) { return $true }
+        $cmd = [string]$p.CommandLine
+        if ($cmd -match '(?s)\bexec\b.*\bresume\b') { return $true }
+        if ($cmd -notmatch '\bresume\b') {
+            # Bare interactive sessions can select a thread after launch.
+            if ($cmd -match '^\s*(?:"[^"]*codex\.exe"|\S*codex\.exe)\s*$') { return $true }
+            continue
+        }
+        if (!$targets.Count -or $targets.Count -ne $TargetTasks.Count -or
+            $cmd -match '(?:^|\s)--(?:last|all)(?:\s|$)' -or $cmd -match '[\r\n]') { return $true }
+        # Only an explicit, unambiguous different target permits coexistence.
+        foreach ($id in $targets) {
+            if ($cmd.IndexOf($id,[StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+        }
+        if ($cmd -notmatch '(?:^|\s)"?resume"?\s+(?:(?:(?:-C|--cd)\s+(?:"[^"]+"|[^\s"]+)|--no-daemon)\s+)*"?([a-f0-9-]{36})"?(?=\s|$)') { return $true }
+        if (!(Test-CcThreadId $Matches[1])) { return $true }
+    }
+    return $false
+}
+
+function Test-CcLiveCliConflict([object[]]$Tasks) {
+    try {
+        $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='codex.exe'" -Property Name,CommandLine -ErrorAction Stop)
+        return Test-CcConflictingCliResumeProcess -Processes $processes -TargetTasks $Tasks
+    } catch { return $true }
+}
+
+function Test-CcCliRelease([hashtable]$Writer,[scriptblock]$CheckConflict) {
+    if ($null -eq $Writer -or !$Writer.ContainsKey('Pending') -or $Writer.Pending -isnot [bool] -or $Writer.Pending) { return $false }
+    try {
+        $busy = & $CheckConflict
+        return ($busy -is [bool] -and !$busy)
+    } catch { return $false }
+}
+
 function Test-CcExecContext($Task) {
     if ($null -eq $Task -or !(Test-CcThreadId $Task.ThreadId) -or !$Task.UnfinishedTurnId) { return $false }
+    foreach ($name in @('Cwd','SandboxType','ApprovalPolicy')) {
+        if (!$Task.PSObject.Properties[$name] -or $Task.$name -isnot [string]) { return $false }
+    }
     if ($Task.SandboxType -cnotin @('read-only','workspace-write','danger-full-access') -or
         $Task.ApprovalPolicy -cnotin @('never','on-request','on-failure','untrusted')) { return $false }
-    return ([string]$Task.Cwd -match '^[a-zA-Z]:\\' -and (Test-Path -LiteralPath $Task.Cwd -PathType Container))
+    $path = [string]$Task.Cwd
+    if ($path -notmatch '^[a-zA-Z]:\\' -or $path -match '[\x00-\x1F"]|(?:^|\\)\.\.?(?:\\|$)') { return $false }
+    try {
+        return ([IO.Path]::GetFullPath($path) -ceq $path -and (Test-Path -LiteralPath $path -PathType Container))
+    } catch { return $false }
 }
 
 function Test-CcTurnProgress($Before,$After) {
@@ -589,6 +658,7 @@ function Test-CcTurnProgress($Before,$After) {
 
 function Test-CcSameOpenTurn($Original,$Current) {
     if ($null -eq $Current -or !(Test-CcThreadId $Original.ThreadId) -or !$Original.UnfinishedTurnId) { return $false }
+    if (!(Test-CcSameExecContext $Original $Current)) { return $false }
     if ($Current.ThreadId -cne $Original.ThreadId -or $Current.Originator -cne 'Codex Desktop' -or
         ![string]::Equals($Current.UnfinishedTurnId,$Original.UnfinishedTurnId,[StringComparison]::Ordinal) -or
         ![string]::Equals($Current.RolloutPath,$Original.RolloutPath,[StringComparison]::OrdinalIgnoreCase) -or
@@ -615,15 +685,19 @@ function Test-CcSameOpenTurn($Original,$Current) {
     return $false
 }
 
-function New-CcTurnReceipt([string]$Directory,$Task) {
+function Get-CcTurnReceiptPath([string]$Directory,$Task) {
     if (!(Test-CcThreadId $Task.ThreadId) -or !$Task.UnfinishedTurnId) { throw 'INVALID_TURN_ID' }
-    [void][IO.Directory]::CreateDirectory($Directory)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $key = ([string]$Task.ThreadId).ToLowerInvariant() + '|' + $Task.UnfinishedTurnId
         $name = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-','')
     } finally { $sha.Dispose() }
-    $path = Join-Path $Directory ($name + '.receipt')
+    return Join-Path $Directory ($name + '.receipt')
+}
+
+function New-CcTurnReceipt([string]$Directory,$Task) {
+    $path = Get-CcTurnReceiptPath $Directory $Task
+    [void][IO.Directory]::CreateDirectory($Directory)
     # CreateNew is atomic across instances. Retain an uncertain reservation until manual review.
     $file = [IO.File]::Open($path,'CreateNew','Write','None')
     try {
@@ -645,12 +719,19 @@ function Invoke-CodexTaskContinuationCore {
         [int]$MaxTasksToResume = 3,
         [string]$ContinuationPrompt = '',
         [string]$ReceiptRoot = '',
+        [switch]$InteractiveCli,
         [Parameter(Mandatory = $true)][scriptblock]$RolloutStateProvider,
         [Parameter(Mandatory = $true)][scriptblock]$ResumeExecutor
     )
 
     if ($ContinuationMode -cnotin @('DesktopUiResume','ExecResume','QueueResume')) { throw 'INVALID_CONTINUATION_MODE' }
     $tasks = @($PreRestartTasks)
+    if ($InteractiveCli -and (!$ResumeTasks -or $ContinuationMode -cne 'ExecResume' -or $AllowMultipleTasks -or $tasks.Count -ne 1)) {
+        throw 'INTERACTIVE_CLI_REQUIRES_ONE_EXPLICIT_EXEC_RESUME'
+    }
+    if ($ResumeTasks -and $ContinuationMode -ceq 'ExecResume' -and $tasks.Count -gt 1) {
+        throw 'CLI_REQUIRES_ONE_TARGET'
+    }
     if ($tasks.Count -eq 0) {
         return [pscustomobject]@{
             Status                      = 'NO_UNFINISHED_TASK'
@@ -747,6 +828,14 @@ function Invoke-CodexTaskContinuationCore {
         }
         if ($null -ne $preCheckState) {
             $already = Test-RolloutShowsNewResumedTurn -PreTask $task -PostState $preCheckState -RestartCompletedAtUtc $RestartCompletedAtUtc
+            if ($already.Verified -and $ContinuationMode -ceq 'ExecResume' -and !$InteractiveCli) {
+                # An external turn is not evidence of this child's completion.
+                $allVerified=$false
+                if (!$firstFailureCode) { $firstFailureCode='CLI_EXTERNAL_TURN' }
+                $reports.Add([pscustomobject]@{ThreadId=$task.ThreadId; Action='ALREADY_RESUMED_EXTERNALLY'; Verified=$false
+                    Detail='External turn detected. No CLI launched.'})
+                continue
+            }
             if ($already.Verified) {
                 $verifiedCount++
                 $reports.Add([pscustomobject]@{
@@ -800,14 +889,15 @@ function Invoke-CodexTaskContinuationCore {
         $cliTitle = if ($null -ne $execRes -and $execRes.PSObject.Properties['CliWindowTitle'] -and $null -ne $execRes.CliWindowTitle) { [string]$execRes.CliWindowTitle } else { '' }
         $cliPid   = if ($null -ne $execRes -and $execRes.PSObject.Properties['CliProcessId'] -and $null -ne $execRes.CliProcessId) { [int]$execRes.CliProcessId } else { 0 }
 
-        if ($null -eq $execRes -or (-not [bool]$execRes.InvokedOk)) {
+        if ($null -eq $execRes -or $execRes -is [array] -or !$execRes.PSObject.Properties['InvokedOk'] -or
+            $execRes.InvokedOk -isnot [bool] -or !$execRes.InvokedOk) {
             $allVerified = $false
             if (!$firstFailureCode) {
                 $firstFailureCode = 'CONTINUATION_EXEC_FAILED'
                 if ($null -ne $execRes -and $execRes.PSObject.Properties['ReasonCode'] -and
-                    [string]$execRes.ReasonCode -cmatch '^(?:DESKTOP|CLI_DIALOG)_[A-Z_]{1,60}$') { $firstFailureCode = $execRes.ReasonCode }
+                    [string]$execRes.ReasonCode -cmatch '^(?:DESKTOP|CLI)_[A-Z_]{1,60}$') { $firstFailureCode = $execRes.ReasonCode }
             }
-            $dt = if ($null -ne $execRes) { [string]$execRes.Detail } else { 'Continuation executor returned failure.' }
+            $dt = if ($null -ne $execRes -and $execRes.PSObject.Properties['Detail']) { [string]$execRes.Detail } else { 'Continuation executor returned failure.' }
             $reports.Add([pscustomobject]@{
                 ThreadId       = [string]$task.ThreadId
                 CwdLeaf        = [string]$task.CwdLeaf
@@ -832,7 +922,14 @@ function Invoke-CodexTaskContinuationCore {
         }
         $check = Test-RolloutShowsNewResumedTurn -PreTask $task -PostState $postState -RestartCompletedAtUtc $RestartCompletedAtUtc
 
-        if ($check.Verified) {
+        $turnMatches = $execRes.PSObject.Properties['NewTurnId'] -and
+            ![string]::IsNullOrWhiteSpace([string]$execRes.NewTurnId) -and
+            [string]::Equals([string]$execRes.NewTurnId,[string]$check.NewTurnId,[StringComparison]::Ordinal)
+        $needsExit = ($ContinuationMode -ceq 'ExecResume' -and !$InteractiveCli)
+        $released = !$needsExit -or ($execRes.PSObject.Properties['WriterReleased'] -and
+            $execRes.WriterReleased -is [bool] -and $execRes.WriterReleased -and $check.Completed -and
+            $postState.LastStartedTurnId -ceq $check.NewTurnId -and $postState.LastCompletedTurnId -ceq $check.NewTurnId)
+        if ($check.Verified -and $turnMatches -and $released) {
             if ($receipt) { [IO.File]::WriteAllText($receipt,('VERIFIED ' + [datetime]::UtcNow.ToString('o')),[Text.Encoding]::ASCII) }
             $verifiedCount++
             $reports.Add([pscustomobject]@{
@@ -850,6 +947,8 @@ function Invoke-CodexTaskContinuationCore {
         } else {
             $allVerified = $false
             $code = if ($ContinuationMode -ceq 'QueueResume') { 'QUEUED_UNVERIFIED_START' } else { 'CONTINUATION_UNVERIFIED_NO_NEW_TURN' }
+            if ($check.Verified -and !$turnMatches) { $code = 'CONTINUATION_TURN_MISMATCH' }
+            elseif ($check.Verified -and !$released) { $code = 'CLI_RELEASE_OR_COMPLETION_UNPROVEN' }
             if ($firstFailureCode -eq '') { $firstFailureCode = $code }
             $reports.Add([pscustomobject]@{
                 ThreadId       = [string]$task.ThreadId
@@ -861,7 +960,7 @@ function Invoke-CodexTaskContinuationCore {
                 Verified       = $false
                 CliWindowTitle = $cliTitle
                 CliProcessId   = $cliPid
-                Detail         = $check.Detail
+                Detail         = if ($check.Verified) { $code } else { $check.Detail }
             })
         }
     }
@@ -1667,50 +1766,12 @@ namespace CcCodexDesktopUi {
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
         [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lp);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int nCmdShow);
-        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
         [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr res);
 
-        public static IntPtr FindTopWindowByTitlePrefix(string prefix) {
-            if (string.IsNullOrEmpty(prefix)) return IntPtr.Zero;
-            IntPtr found = IntPtr.Zero;
-            EnumWindows((h, lp) => {
-                if (!IsWindowVisible(h)) return true;
-                var tb = new StringBuilder(512);
-                GetWindowText(h, tb, 512);
-                if (tb.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) {
-                    found = h;
-                    return false;
-                }
-                return true;
-            }, IntPtr.Zero);
-            return found;
-        }
-
-        public static IntPtr FindTopWindowForPid(int targetPid) {
-            if (targetPid <= 0) return IntPtr.Zero;
-            IntPtr found = IntPtr.Zero;
-            EnumWindows((h, lp) => {
-                uint pid;
-                GetWindowThreadProcessId(h, out pid);
-                if ((int)pid != targetPid) return true;
-                if (!IsWindowVisible(h)) return true;
-                found = h;
-                return false;
-            }, IntPtr.Zero);
-            return found;
-        }
-
-        public static bool BringWindowToFront(IntPtr h) {
-            if (h == IntPtr.Zero) return false;
-            if (IsIconic(h)) ShowWindow(h, 9);
-            else ShowWindow(h, 5);
-            return SetForegroundWindow(h);
-        }
 
         public static List<IntPtr> GetTopChromeWindowsForPid(int targetPid) {
             var list = new List<IntPtr>();
@@ -1775,8 +1836,7 @@ function Invoke-LiveCodexDesktopUiResume {
         [int]$VerifyStartTimeoutSec = 30,
         [int]$MaxContinueAttempts = 5,
         [switch]$RestoreWindowIfMinimized,
-        [AllowNull()]$DesktopLaunch = $null,
-        [switch]$StrictInputGuard
+        [AllowNull()]$DesktopLaunch = $null
     )
 
     Ensure-CodexDesktopUiWin32Helper
@@ -1867,7 +1927,6 @@ function Invoke-LiveCodexDesktopUiResume {
     }
 
     $readScopedInput = {
-        if (-not $StrictInputGuard) { return [long]$stateBox.BaselineInputTick }
         return Update-CcInputGuard -State $stateBox -Sample (Get-CcDesktopInputSample)
     }
 
@@ -2130,6 +2189,7 @@ function Invoke-LiveCodexDesktopUiResume {
 
     return [pscustomobject]@{
         InvokedOk    = [bool]$retryRes.InvokedOk
+        NewTurnId    = if ($retryRes.PSObject.Properties['NewTurnId']) { [string]$retryRes.NewTurnId } else { '' }
         ReasonCode   = [string]$retryRes.ReasonCode
         AttemptsUsed = [int]$retryRes.AttemptsUsed
         Detail       = "$($retryRes.ReasonCode):$($retryRes.Detail)"
@@ -2161,51 +2221,74 @@ function Format-Win32CommandLineArg {
     return $sb.ToString()
 }
 
-function Build-CodexInteractiveCliLaunchSpec {
-    param(
-        [Parameter(Mandatory = $true)][string]$CodexExe,
-        [Parameter(Mandatory = $true)]$Task,
-        [Parameter(Mandatory = $true)][string]$PromptText,
-        [AllowNull()][string]$WindowsTerminalExe = '',
-        [switch]$SkipTerminalPathCheck
-    )
-    if ([string]::IsNullOrWhiteSpace($CodexExe)) { throw 'INVALID_CODEX_EXE' }
-    if ($null -eq $Task -or !(Test-CcThreadId ([string]$Task.ThreadId))) { throw 'INVALID_THREAD_ID' }
+function Build-CcCliSpec {
+    param([string]$CodexExe,$Task,[string]$PromptText,[switch]$InteractiveCli)
     if (!(Test-CcExecContext $Task)) { throw 'UNVERIFIED_CONTEXT' }
+    if ($CodexExe -notmatch '^[a-zA-Z]:\\' -or $CodexExe -match '[\0\r\n"]' -or
+        [IO.Path]::GetFileName($CodexExe) -ine 'codex.exe') { throw 'INVALID_CODEX_EXE' }
     if ([string]::IsNullOrWhiteSpace($PromptText) -or $PromptText -match '[\0\r\n]' -or $PromptText.StartsWith('-')) {
         throw 'INVALID_PROMPT_TEXT'
     }
-    $threadId = [string]$Task.ThreadId
-    $workDir  = [string]$Task.Cwd
-    $title    = 'Codex CLI - ' + $threadId.Substring(0, 8)
-    $codexArgs = 'resume -C ' + (Format-Win32CommandLineArg $workDir) + ' ' + $threadId + ' ' + (Format-Win32CommandLineArg $PromptText)
-
-    $hasSemicolon = $workDir.Contains(';') -or $CodexExe.Contains(';') -or $PromptText.Contains(';')
-    $wtReady = (-not [string]::IsNullOrWhiteSpace($WindowsTerminalExe)) -and (-not $hasSemicolon) -and
-        ($SkipTerminalPathCheck -or (Test-Path -LiteralPath $WindowsTerminalExe -PathType Leaf))
-    if ($wtReady) {
-        $wtArgs = '-w new -d ' + (Format-Win32CommandLineArg $workDir) +
-            ' --title ' + (Format-Win32CommandLineArg $title) +
-            ' --suppressApplicationTitle' +
-            ' -- ' + (Format-Win32CommandLineArg $CodexExe) + ' ' + $codexArgs
-        return [pscustomobject]@{
-            LauncherKind     = 'WindowsTerminal'
-            FilePath         = $WindowsTerminalExe
-            WorkingDirectory = $workDir
-            Arguments        = $wtArgs
-            WindowTitle      = $title
-            ThreadId         = $threadId
-        }
+    # Both modes are capped at read-only with no automatic permission escalation.
+    # The unattended prompt is supplied on stdin only. No shell or terminal broker.
+    $flags = '-a never -s read-only '
+    $arguments = if ($InteractiveCli) {
+        $flags + 'resume --no-daemon ' + $Task.ThreadId + ' ' + (Format-Win32CommandLineArg $PromptText)
+    } else {
+        $flags + 'exec resume --skip-git-repo-check ' + $Task.ThreadId + ' -'
     }
     return [pscustomobject]@{
-        LauncherKind     = 'DirectConsole'
-        FilePath         = $CodexExe
-        WorkingDirectory = $workDir
-        Arguments        = $codexArgs
-        WindowTitle      = $title
-        ThreadId         = $threadId
+        FilePath=$CodexExe; WorkingDirectory=[string]$Task.Cwd; Arguments=$arguments
+        Interactive=[bool]$InteractiveCli; RedirectInput=(!$InteractiveCli)
     }
 }
+
+function Wait-CcReadOnlyCli {
+    param($Task,[datetime]$StartedUtc,[scriptblock]$ReadRollout,[scriptblock]$WaitExit,
+          [scriptblock]$ReadExitCode,[hashtable]$Writer,[int]$TimeoutSec=180,[int]$PollMs=500)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $bound = ''
+    $mismatch = $false
+    $exitKnown = $false
+    $reason = 'CLI_WRITER_UNRELEASED'
+    $completed = $false
+    do {
+        $leftMs = [long]$TimeoutSec * 1000 - $timer.ElapsedMilliseconds
+        $slice = [int][Math]::Max(0L,[Math]::Min([long]$PollMs,$leftMs))
+        $exited = & $WaitExit $slice
+        if ($exited -isnot [bool]) { break }
+        if ($exited) {
+            $Writer.Pending = $false
+            $exitKnown = $true
+            $code = & $ReadExitCode
+            if ($code -isnot [int] -or $code -ne 0) { $reason='CLI_EXIT_FAILED'; break }
+            $reason='CLI_COMPLETION_UNVERIFIED'
+        }
+        $st = $null
+        try { $st = & $ReadRollout $Task.RolloutPath } catch { $st=$null }
+        if ($null -ne $st) {
+            $proof = Test-RolloutShowsNewResumedTurn $Task $st $StartedUtc
+            if ($proof.NewTurnId) {
+                if (!$bound) { $bound=[string]$proof.NewTurnId }
+                if ($bound -cne $proof.NewTurnId -or !$proof.Verified) { $mismatch=$true }
+            }
+            if ($st.ThreadId -cne $Task.ThreadId -or $st.Originator -cne 'Codex Desktop' -or
+                $st.RolloutPath -ine $Task.RolloutPath) { $mismatch=$true }
+            if ($exited -and $proof.Verified -and $proof.Completed -and $bound -and
+                $st.LastStartedTurnId -ceq $bound -and $st.LastCompletedTurnId -ceq $bound -and
+                $st.LastStartedTsUtc -ge $StartedUtc -and $st.LastCompletedTsUtc -ge $st.LastStartedTsUtc) {
+                $completed=$true
+            }
+        }
+        if ($exited) { break }
+    } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSec)
+    if ($exitKnown -and $mismatch) { $reason='CLI_TURN_CHANGED' }
+    $ok = $exitKnown -and $completed -and !$mismatch
+    if ($ok) { $reason='OK' }
+    return [pscustomobject]@{InvokedOk=$ok; NewTurnId=$bound; WriterReleased=$exitKnown
+        ReasonCode=$reason; Detail=$reason}
+}
+
 
 function Wait-CodexInteractiveCliTurnStart {
     param(
@@ -2281,30 +2364,6 @@ function Wait-CodexInteractiveCliTurnStart {
     }
 }
 
-function Show-CodexCliDialogWindow {
-    param(
-        [string]$TitlePrefix = '',
-        [int]$ProcessId = 0
-    )
-    try {
-        Ensure-CodexDesktopUiWin32Helper
-        $h = [IntPtr]::Zero
-        if (-not [string]::IsNullOrEmpty($TitlePrefix)) {
-            $h = [CcCodexDesktopUi.Win32]::FindTopWindowByTitlePrefix($TitlePrefix)
-        }
-        if ($h -eq [IntPtr]::Zero -and $ProcessId -gt 0) {
-            $h = [CcCodexDesktopUi.Win32]::FindTopWindowForPid($ProcessId)
-            if ($h -eq [IntPtr]::Zero) {
-                $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
-                if ($null -ne $p) { $h = [IntPtr]$p.MainWindowHandle }
-            }
-        }
-        if ($h -eq [IntPtr]::Zero) { return $false }
-        return [bool][CcCodexDesktopUi.Win32]::BringWindowToFront($h)
-    } catch {
-        return $false
-    }
-}
 
 function Invoke-LiveCodexResumeExecutor {
     param(
@@ -2317,7 +2376,9 @@ function Invoke-LiveCodexResumeExecutor {
         [int]$MaxContinueAttempts = 5,
         [switch]$RestoreWindowIfMinimized,
         [AllowNull()]$DesktopLaunch = $null,
-        [switch]$HeadlessExecOnly
+        [switch]$HeadlessExecOnly,
+        [switch]$InteractiveCli,
+        [AllowNull()][hashtable]$WriterState = $null
     )
 
     if (!(Test-CcThreadId $Task.ThreadId)) { throw 'INVALID_THREAD_ID' }
@@ -2334,47 +2395,36 @@ function Invoke-LiveCodexResumeExecutor {
     if ($Mode -cne 'ExecResume') { throw 'UNSUPPORTED_LIVE_MODE' }
     if (!(Test-CcExecContext $Task)) { throw 'UNVERIFIED_CONTEXT' }
     $codexExe = Get-OpenAICodexCliExecutable
-    $threadId = [string]$Task.ThreadId
-    $workDir = [string]$Task.Cwd
-    $desktopExe = Join-Path (Split-Path -Parent (Split-Path -Parent $codexExe)) 'ChatGPT.exe'
-    if (@(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" | Where-Object {
-        !$_.ExecutablePath -or $_.ExecutablePath -ieq $desktopExe
-    }).Count) { throw 'DESKTOP_STILL_RUNNING' }
+    # The original Desktop must still be absent after the final rollout scan.
 
-    if (-not $HeadlessExecOnly) {
-        if (!(Test-CcSameOpenTurn $Task (Get-CodexRolloutLifecycleState $Task.RolloutPath))) { throw 'TURN_CHANGED' }
-        $wtCmd = Get-Command 'wt.exe' -ErrorAction SilentlyContinue
-        $wtPath = if ($null -ne $wtCmd) { [string]$wtCmd.Source } else { '' }
-        $spec = Build-CodexInteractiveCliLaunchSpec -CodexExe $codexExe -Task $Task -PromptText $PromptText -WindowsTerminalExe $wtPath
-        $proc = Start-Process -FilePath $spec.FilePath -ArgumentList $spec.Arguments -WorkingDirectory $spec.WorkingDirectory -WindowStyle Normal -PassThru
-        $cliPid = if ($spec.LauncherKind -ceq 'DirectConsole' -and $null -ne $proc) { [int]$proc.Id } else { 0 }
-        $exitCheck = if ($spec.LauncherKind -ceq 'DirectConsole' -and $null -ne $proc) {
-            ({ return [bool]$proc.HasExited }.GetNewClosure())
-        } else { $null }
-        $rolloutFn = Get-Command Get-CodexRolloutLifecycleState -CommandType Function
-        $waitRes = Wait-CodexInteractiveCliTurnStart `
-            -Task $Task `
-            -RestartCompletedAtUtc $RestartCompletedAtUtc `
-            -RolloutStateProvider ({ param($p) & $rolloutFn -FilePath $p }.GetNewClosure()) `
-            -ProcessExitChecker $exitCheck `
-            -TimeoutSec ([Math]::Max(45, $VerifyStartTimeoutSec)) `
-            -PollIntervalMs 500
-        [void](Show-CodexCliDialogWindow -TitlePrefix $spec.WindowTitle -ProcessId $cliPid)
-        return [pscustomobject]@{
-            InvokedOk      = [bool]$waitRes.InvokedOk
-            ReasonCode     = [string]$waitRes.ReasonCode
-            LauncherKind   = [string]$spec.LauncherKind
-            CliWindowTitle = [string]$spec.WindowTitle
-            CliProcessId   = $cliPid
-            Detail         = "$($waitRes.ReasonCode):$($waitRes.Detail)"
-        }
+    if ($InteractiveCli -and $HeadlessExecOnly) { throw 'INCOMPATIBLE_CLI_MODES' }
+    $spec = Build-CcCliSpec -CodexExe $codexExe -Task $Task -PromptText $PromptText -InteractiveCli:$InteractiveCli
+    if (!(Test-CcSameOpenTurn $Task (Get-CodexRolloutLifecycleState $Task.RolloutPath))) { throw 'TURN_CHANGED' }
+    if (Test-CcLiveCliConflict @($Task)) { throw 'CLI_DIALOG_CONFLICT_ACTIVE' }
+    if (@(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -Property ProcessId -ErrorAction Stop).Count) {
+        throw 'DESKTOP_STILL_RUNNING'
+    }
+    $launchFloor=[datetime]::UtcNow
+    if ($RestartCompletedAtUtc -gt $launchFloor) { throw 'CLI_CLOCK_CHANGED' }
+
+    if ($InteractiveCli) {
+        # Explicit standalone action only. The console host owns its own focus.
+        # Never search unrelated windows, send keystrokes or activate a title match.
+        $proc = Start-Process -FilePath $spec.FilePath -ArgumentList $spec.Arguments -WorkingDirectory $spec.WorkingDirectory -WindowStyle Normal -PassThru -ErrorAction Stop
+        if ($null -eq $proc) { throw 'CLI_DIALOG_START_UNVERIFIED' }
+        try {
+            $waitRes = Wait-CodexInteractiveCliTurnStart -Task $Task -RestartCompletedAtUtc $launchFloor `
+                -RolloutStateProvider { param($p) Get-CodexRolloutLifecycleState -FilePath $p } `
+                -ProcessExitChecker { $proc.HasExited } -TimeoutSec ([Math]::Max(45,$VerifyStartTimeoutSec)) -PollIntervalMs 500
+            return [pscustomobject]@{InvokedOk=[bool]$waitRes.InvokedOk; NewTurnId=$waitRes.NewTurnId
+                ReasonCode=$waitRes.ReasonCode; Detail=$waitRes.ReasonCode; CliProcessId=[int]$proc.Id}
+        } finally { $proc.Dispose() }
     }
 
-    # Headless read-only exec fallback (-HeadlessExecOnly).
     $psi = [Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $codexExe
-    $psi.WorkingDirectory = $workDir
-    $psi.Arguments = '-a never -s read-only exec resume --skip-git-repo-check ' + $threadId + ' -'
+    $psi.FileName = $spec.FilePath
+    $psi.WorkingDirectory = $spec.WorkingDirectory
+    $psi.Arguments = $spec.Arguments
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -2382,23 +2432,26 @@ function Invoke-LiveCodexResumeExecutor {
     $psi.RedirectStandardError = $true
     $child = [Diagnostics.Process]::new()
     $child.StartInfo = $psi
+    if ($null -eq $WriterState) { $WriterState = @{Pending=$false} }
+    $started = $false
     try {
-        if (!(Test-CcSameOpenTurn $Task (Get-CodexRolloutLifecycleState $Task.RolloutPath))) { throw 'TURN_CHANGED' }
-        if (!$child.Start()) { throw 'EXEC_START_FAILED' }
-        $child.BeginOutputReadLine()
-        $child.BeginErrorReadLine()
-        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($PromptText)
+        $WriterState.Pending=$true
+        if (!$child.Start()) { $WriterState.Pending=$false; throw 'EXEC_START_FAILED' }
+        $started=$true
+        # Discard both byte streams asynchronously, never echo or retain CLI output.
+        $stdout = $child.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $stderr = $child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $bytes = [Text.Encoding]::UTF8.GetBytes($PromptText)
         $stdin = $child.StandardInput.BaseStream
         try { $stdin.Write($bytes,0,$bytes.Length) } finally { $stdin.Close() }
-        $waitMs = if ($WaitForCompletion) { 900000 } else { 180000 }
-        if (!$child.WaitForExit($waitMs)) {
-            return [pscustomobject]@{ InvokedOk=$false; Detail='EXEC_TIMEOUT:CLI may still be running. Relaunch blocked.' }
-        }
-        if ($child.ExitCode -ne 0) { return [pscustomobject]@{ InvokedOk=$false; Detail='EXEC_FAILED' } }
-    } finally { $child.Dispose() }
-    $st = Get-CodexRolloutLifecycleState $Task.RolloutPath
-    $proof = Test-RolloutShowsNewResumedTurn $Task $st $RestartCompletedAtUtc
-    return [pscustomobject]@{ InvokedOk=($proof.Verified -and $proof.Completed); Detail='EXEC_COMPLETION_CHECK' }
+        $timeout = if ($WaitForCompletion) { 900 } else { 180 }
+        return Wait-CcReadOnlyCli -Task $Task -StartedUtc $launchFloor -Writer $WriterState `
+            -ReadRollout { param($p) Get-CodexRolloutLifecycleState -FilePath $p } `
+            -WaitExit { param($ms) $child.WaitForExit($ms) } -ReadExitCode { [int]$child.ExitCode } -TimeoutSec $timeout
+    } finally {
+        if ($started -and $child.HasExited) { $WriterState.Pending=$false }
+        $child.Dispose()
+    }
 }
 
 if ($LoadFunctionsOnly) {
@@ -2409,9 +2462,26 @@ if ([string]::IsNullOrWhiteSpace($SessionsRoot)) {
     $SessionsRoot = Join-Path (Join-Path $env:USERPROFILE '.codex') 'sessions'
 }
 
+if ($InteractiveCli -and (!$ResumeTasks -or $ContinuationMode -cne 'ExecResume' -or $AllowMultipleTasks)) {
+    throw 'INTERACTIVE_CLI_REQUIRES_ONE_EXPLICIT_EXEC_RESUME'
+}
+$standaloneMutex=$null
+try {
+if ($ResumeTasks) {
+    . (Join-Path $PSScriptRoot 'cc-codex-config.ps1')
+    $standaloneMutex=Enter-CcSwitchMutex
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'cc-codex-auto-switch.latch.json')) { throw 'ACTIVE_LATCH' }
+}
 $nowUtc = (Get-Date).ToUniversalTime()
 $found = Find-InterruptedCodexDesktopTasks -SessionsRoot $SessionsRoot -LookbackMinutes $LookbackMinutes -IncludeAbortedTasks:$IncludeAbortedTasks -ReferenceNowUtc $nowUtc
 if ($found.Status -cne 'OK') { throw 'INCOMPLETE_SCAN' }
+if ($ResumeTasks -and $ContinuationMode -ceq 'ExecResume') {
+    if (@($found.UnfinishedTasks).Count -ne 1) { throw 'CLI_REQUIRES_ONE_TARGET' }
+    if (Test-CcLiveCliConflict $found.UnfinishedTasks) { throw 'CLI_DIALOG_CONFLICT_ACTIVE' }
+    if (!(Test-CcExecContext $found.UnfinishedTasks[0])) { throw 'UNVERIFIED_CONTEXT' }
+    if (@(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -Property ProcessId -ErrorAction Stop).Count) { throw 'DESKTOP_STILL_RUNNING' }
+}
+$manualCli=[bool]$InteractiveCli
 $receiptRoot = Join-Path $PSScriptRoot '.cc-turn-receipts'
 $liveExecFn = Get-Command Invoke-LiveCodexResumeExecutor -CommandType Function
 $liveStateFn = Get-Command Get-CodexRolloutLifecycleState -CommandType Function
@@ -2422,7 +2492,7 @@ $restoreWin  = [bool]$RestoreWindowIfMinimized
 $result = Invoke-CodexTaskContinuationCore `
     -PreRestartTasks $found.UnfinishedTasks `
     -RestartCompletedAtUtc $nowUtc `
-    -ResumeTasks:$ResumeTasks `
+    -ResumeTasks:$ResumeTasks -InteractiveCli:$manualCli `
     -ContinuationMode $ContinuationMode `
     -AllowMultipleTasks:$AllowMultipleTasks `
     -MaxTasksToResume $MaxTasksToResume `
@@ -2431,7 +2501,7 @@ $result = Invoke-CodexTaskContinuationCore `
     -RolloutStateProvider ({ param($p) & $liveStateFn -FilePath $p }.GetNewClosure()) `
     -ResumeExecutor ({
         param($t, $m, $pr)
-        & $liveExecFn -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $nowUtc -WaitForCompletion:$waitFlag -VerifyStartTimeoutSec $verifySec -RestoreWindowIfMinimized:$restoreWin
+        & $liveExecFn -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $nowUtc -WaitForCompletion:$waitFlag -VerifyStartTimeoutSec $verifySec -RestoreWindowIfMinimized:$restoreWin -InteractiveCli:$manualCli
     }.GetNewClosure())
 
 $result
@@ -2439,3 +2509,6 @@ if ($result.Status -in @('NO_UNFINISHED_TASK', 'CONTINUATION_VERIFIED', 'CONTINU
     exit 0
 }
 exit 1
+} finally {
+    if ($null -ne $standaloneMutex) { $standaloneMutex.ReleaseMutex(); $standaloneMutex.Dispose() }
+}

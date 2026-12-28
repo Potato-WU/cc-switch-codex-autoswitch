@@ -49,14 +49,14 @@ $hoursW   = -join @([char]0x5C0F, [char]0x65F6)
 $remainW  = -join @([char]0x5269, [char]0x4F59)
 $exhaustW = -join @([char]0x5DF2, [char]0x7528, [char]0x5B8C)
 
-$cardA1Full = "OpenAI Official${fwOpen}T1${fwClose}_a1"
-$cardC3Full = "OpenAI Official${fwOpen}T1${fwClose}_c3"
-$cardC3Half = 'OpenAI Official (T1) _c3'
+$cardMaFull = "OpenAI Official${fwOpen}T1${fwClose}_a1"
+$cardChFull = "OpenAI Official${fwOpen}T1${fwClose}_c3"
+$cardChHalf = 'OpenAI Official (T1) _c3'
 $fakeInst   = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0'
 $fakeExe    = "$fakeInst\app\ChatGPT.exe"
 $fakeAumid  = 'OpenAI.Codex_2p2nqsd0c76g0!App'
 
-$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cc_auto_c3ain_test_" + [guid]::NewGuid().ToString('N'))
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cc_auto_chain_test_" + [guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $tempDir -Force)
 
 try {
@@ -97,8 +97,8 @@ try {
             PostSwitchVerified = $PostSwitchVerified
             RestartOk          = $RestartOk
             RestartFailCode    = $RestartFailCode
-            CardMaFull         = $cardA1Full
-            CardChFull         = $cardC3Full
+            CardMaFull         = $cardMaFull
+            CardChFull         = $cardChFull
             FakeExe            = $fakeExe
             FakeAumid          = $fakeAumid
             TickCount          = 0
@@ -189,7 +189,7 @@ try {
 
     # 1A: Active 5h = 10% without -ForceCheck stops cleanly
     $m1A = New-DefaultMocks -ActivePct 10
-    $r1A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardC3Full -LatchFilePath (New-TempLatch) `
+    $r1A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardChFull -LatchFilePath (New-TempLatch) `
         -ClockProvider $m1A.ClockProvider -ActiveQuotaProvider $m1A.ActiveQuotaProvider `
         -CandidateMapProvider $m1A.CandidateMapProvider -CodexTreeProvider $m1A.CodexTreeProvider `
         -ConfirmProvider $m1A.ConfirmProvider -PreSwitchVerifyProvider $m1A.PreSwitchVerifyProvider `
@@ -214,7 +214,7 @@ try {
 
     # 1C: Unverified cached active quota rejected
     $m1C = New-DefaultMocks -ActivePct 2 -FreshQuota $false
-    $r1C = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardC3Full -LatchFilePath (New-TempLatch) `
+    $r1C = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardChFull -LatchFilePath (New-TempLatch) `
         -ClockProvider $m1C.ClockProvider -ActiveQuotaProvider $m1C.ActiveQuotaProvider `
         -CandidateMapProvider $m1C.CandidateMapProvider -CodexTreeProvider $m1C.CodexTreeProvider `
         -ConfirmProvider $m1C.ConfirmProvider -PreSwitchVerifyProvider $m1C.PreSwitchVerifyProvider `
@@ -235,14 +235,14 @@ try {
         -SwitchInvokeProvider $m2A.SwitchInvokeProvider -PostSwitchVerifyProvider $m2A.PostSwitchVerifyProvider `
         -CodexRestartProvider $m2A.CodexRestartProvider
     Assert-Equal $r2A.Status 'DRY_RUN_READY' '2A: default dry-run ready'
-    Assert-Equal $r2A.TargetCardName $cardC3Full '2A: verbatim full-width target card'
+    Assert-Equal $r2A.TargetCardName $cardChFull '2A: verbatim full-width target card'
     Assert-Equal $r2A.CodexOldRootPid 13500 '2A: reports discovered Codex desktop root PID'
     Assert-Equal $m2A.State.SwitchCalls 0 '2A: 0 switches'
     Assert-Equal $m2A.State.RestartCalls 0 '2A: 0 restarts'
 
     # 2B: Half-width -ConfirmTargetCard rejected against full-width live target
     $m2B = New-DefaultMocks -ActivePct 5
-    $r2B = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardC3Half -LatchFilePath (New-TempLatch) `
+    $r2B = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardChHalf -LatchFilePath (New-TempLatch) `
         -ClockProvider $m2B.ClockProvider -ActiveQuotaProvider $m2B.ActiveQuotaProvider `
         -CandidateMapProvider $m2B.CandidateMapProvider -CodexTreeProvider $m2B.CodexTreeProvider `
         -ConfirmProvider $m2B.ConfirmProvider -PreSwitchVerifyProvider $m2B.PreSwitchVerifyProvider `
@@ -274,7 +274,7 @@ try {
 
     # 2D: Pre-switch UI drift after confirmation aborts cleanly with 0 switches
     $m2D = New-DefaultMocks -ActivePct 5 -PreSwitchValid $false
-    $r2D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardC3Full -LatchFilePath (New-TempLatch) `
+    $r2D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardChFull -LatchFilePath (New-TempLatch) `
         -ClockProvider $m2D.ClockProvider -ActiveQuotaProvider $m2D.ActiveQuotaProvider `
         -CandidateMapProvider $m2D.CandidateMapProvider -CodexTreeProvider $m2D.CodexTreeProvider `
         -ConfirmProvider $m2D.ConfirmProvider -PreSwitchVerifyProvider $m2D.PreSwitchVerifyProvider `
@@ -289,7 +289,7 @@ try {
     # 3A: Switch throws -> persistent latch active, NO restart, next run blocked until cleared
     $latch3A = New-TempLatch
     $m3A = New-DefaultMocks -ActivePct 3 -SwitchThrows $true
-    $r3A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardC3Full -LatchFilePath $latch3A `
+    $r3A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardChFull -LatchFilePath $latch3A `
         -ClockProvider $m3A.ClockProvider -ActiveQuotaProvider $m3A.ActiveQuotaProvider `
         -CandidateMapProvider $m3A.CandidateMapProvider -CodexTreeProvider $m3A.CodexTreeProvider `
         -ConfirmProvider $m3A.ConfirmProvider -PreSwitchVerifyProvider $m3A.PreSwitchVerifyProvider `
@@ -302,7 +302,7 @@ try {
 
     # 3B: Subsequent run against same latch file is immediately blocked
     $m3B = New-DefaultMocks -ActivePct 3
-    $r3B = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardC3Full -LatchFilePath $latch3A `
+    $r3B = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardChFull -LatchFilePath $latch3A `
         -ClockProvider $m3B.ClockProvider -ActiveQuotaProvider $m3B.ActiveQuotaProvider `
         -CandidateMapProvider $m3B.CandidateMapProvider -CodexTreeProvider $m3B.CodexTreeProvider `
         -ConfirmProvider $m3B.ConfirmProvider -PreSwitchVerifyProvider $m3B.PreSwitchVerifyProvider `
@@ -319,7 +319,7 @@ try {
     # 3D: Switch invokes OK but post-switch UI fails verification -> locked, NO restart
     $latch3D = New-TempLatch
     $m3D = New-DefaultMocks -ActivePct 3 -PostSwitchVerified $false
-    $r3D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardC3Full -LatchFilePath $latch3D `
+    $r3D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardChFull -LatchFilePath $latch3D `
         -ClockProvider $m3D.ClockProvider -ActiveQuotaProvider $m3D.ActiveQuotaProvider `
         -CandidateMapProvider $m3D.CandidateMapProvider -CodexTreeProvider $m3D.CodexTreeProvider `
         -ConfirmProvider $m3D.ConfirmProvider -PreSwitchVerifyProvider $m3D.PreSwitchVerifyProvider `
@@ -375,7 +375,7 @@ try {
     # 4D: Restart relaunch failure persists lockout latch
     $latch4D = New-TempLatch
     $m4D = New-DefaultMocks -ActivePct 3 -RestartOk $false -RestartFailCode 'LOCKED_RESTART_RELAUNCH_FAILED'
-    $r4D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardC3Full -LatchFilePath $latch4D `
+    $r4D = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardChFull -LatchFilePath $latch4D `
         -ClockProvider $m4D.ClockProvider -ActiveQuotaProvider $m4D.ActiveQuotaProvider `
         -CandidateMapProvider $m4D.CandidateMapProvider -CodexTreeProvider $m4D.CodexTreeProvider `
         -ConfirmProvider $m4D.ConfirmProvider -PreSwitchVerifyProvider $m4D.PreSwitchVerifyProvider `
@@ -390,14 +390,14 @@ try {
     # 5A: Full switch + restart verified, latch cleared, SessionContinuationVerified=$false
     $latch5A = New-TempLatch
     $m5A = New-DefaultMocks -ActivePct 4
-    $r5A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardC3Full -LatchFilePath $latch5A `
+    $r5A = Invoke-AutoSwitchAndRestartCore -Apply -ConfirmTargetCard $cardChFull -LatchFilePath $latch5A `
         -ClockProvider $m5A.ClockProvider -ActiveQuotaProvider $m5A.ActiveQuotaProvider `
         -CandidateMapProvider $m5A.CandidateMapProvider -CodexTreeProvider $m5A.CodexTreeProvider `
         -ConfirmProvider $m5A.ConfirmProvider -PreSwitchVerifyProvider $m5A.PreSwitchVerifyProvider `
         -SwitchInvokeProvider $m5A.SwitchInvokeProvider -PostSwitchVerifyProvider $m5A.PostSwitchVerifyProvider `
         -CodexRestartProvider $m5A.CodexRestartProvider
     Assert-Equal $r5A.Status 'SWITCH_AND_RESTART_VERIFIED' '5A: full happy path verified'
-    Assert-Equal $r5A.TargetCardName $cardC3Full '5A: exact full-width target card'
+    Assert-Equal $r5A.TargetCardName $cardChFull '5A: exact full-width target card'
     Assert-Equal $r5A.CodexNewRootPid 44056 '5A: new root PID reported'
     Assert-True ($r5A.SwitchInvoked -and $r5A.PostSwitchUiVerified -and $r5A.RestartInvoked -and $r5A.RestartVerified) '5A: all execution flags true'
     Assert-True (-not $r5A.SessionContinuationVerified) '5A: honestly reports SessionContinuationVerified=false'
@@ -410,7 +410,7 @@ try {
     # 5B: -SkipRestart happy path
     $latch5B = New-TempLatch
     $m5B = New-DefaultMocks -ActivePct 4
-    $r5B = Invoke-AutoSwitchAndRestartCore -Apply -SkipRestart -ConfirmTargetCard $cardC3Full -LatchFilePath $latch5B `
+    $r5B = Invoke-AutoSwitchAndRestartCore -Apply -SkipRestart -ConfirmTargetCard $cardChFull -LatchFilePath $latch5B `
         -ClockProvider $m5B.ClockProvider -ActiveQuotaProvider $m5B.ActiveQuotaProvider `
         -CandidateMapProvider $m5B.CandidateMapProvider -CodexTreeProvider $m5B.CodexTreeProvider `
         -ConfirmProvider $m5B.ConfirmProvider -PreSwitchVerifyProvider $m5B.PreSwitchVerifyProvider `
@@ -435,7 +435,7 @@ try {
     $latch6A = New-TempLatch
     $m6A = New-DefaultMocks -ActivePct 3
     $contCalls6A = [ordered]@{ Count = 0 }
-    $r6A = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardC3Full -LatchFilePath $latch6A `
+    $r6A = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardChFull -LatchFilePath $latch6A `
         -ClockProvider $m6A.ClockProvider -ActiveQuotaProvider $m6A.ActiveQuotaProvider `
         -CandidateMapProvider $m6A.CandidateMapProvider -CodexTreeProvider $m6A.CodexTreeProvider `
         -ConfirmProvider $m6A.ConfirmProvider -PreSwitchVerifyProvider $m6A.PreSwitchVerifyProvider `
@@ -462,7 +462,7 @@ try {
     # 6B: -AutoContinueTasks when continuation fails -> SWITCH_RESTART_OK_CONTINUATION_UNVERIFIED (honest false!)
     $latch6B = New-TempLatch
     $m6B = New-DefaultMocks -ActivePct 3
-    $r6B = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardC3Full -LatchFilePath $latch6B `
+    $r6B = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardChFull -LatchFilePath $latch6B `
         -ClockProvider $m6B.ClockProvider -ActiveQuotaProvider $m6B.ActiveQuotaProvider `
         -CandidateMapProvider $m6B.CandidateMapProvider -CodexTreeProvider $m6B.CodexTreeProvider `
         -ConfirmProvider $m6B.ConfirmProvider -PreSwitchVerifyProvider $m6B.PreSwitchVerifyProvider `
@@ -487,7 +487,7 @@ try {
     # 6C: -AutoContinueTasks when 0 unfinished tasks -> SWITCH_AND_RESTART_VERIFIED + SessionContinuationVerified=true
     $latch6C = New-TempLatch
     $m6C = New-DefaultMocks -ActivePct 3
-    $r6C = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardC3Full -LatchFilePath $latch6C `
+    $r6C = Invoke-AutoSwitchAndRestartCore -Apply -AutoContinueTasks -ConfirmTargetCard $cardChFull -LatchFilePath $latch6C `
         -ClockProvider $m6C.ClockProvider -ActiveQuotaProvider $m6C.ActiveQuotaProvider `
         -CandidateMapProvider $m6C.CandidateMapProvider -CodexTreeProvider $m6C.CodexTreeProvider `
         -ConfirmProvider $m6C.ConfirmProvider -PreSwitchVerifyProvider $m6C.PreSwitchVerifyProvider `
@@ -591,7 +591,7 @@ try {
     Assert-True $ord6E2.EarlyCbPassed '6E2: ExecResume passes non-null earlyCb so it runs BEFORE Desktop relaunch'
     Assert-Equal $r6E2.Status 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' '6E2: ExecResume full status'
 
-    # 6E3: ExecResume unverified/timeout must still relaunch Desktop and keep latch CLEAR with CLI_DIALOG_* preserved
+    # A released child with no completion proof permits Desktop recovery, never success.
     $latch6E3 = New-TempLatch
     $m6E3 = New-DefaultMocks -ActivePct 5
     $r6E3 = Invoke-AutoSwitchAndRestartCore -Apply -UnattendedAutoSwitch -AutoContinueTasks -ContinuationMode 'ExecResume' -LatchFilePath $latch6E3 `
@@ -884,7 +884,7 @@ try {
             [pscustomobject]@{Status='CONTINUATION_VERIFIED';ReasonCode='OK';Detail='synthetic';ResumedCount=$x.Sent;SessionContinuationVerified=$true}
         }.GetNewClosure()
         $testResult=Invoke-AutoSwitchAndRestartCore @params
-        if ($scenario -in @('onlyA','newerB','olderB','Bappears','scheduledOverride','quota')) {
+        if ($scenario -eq 'onlyA') {
             Assert-Equal $testResult.Status 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' "Verified $scenario"
             Assert-Equal $x.Sent 1 "Single submit $scenario"
             Assert-Equal $x.Target $mt1.ThreadId "Thread A only $scenario"
@@ -892,7 +892,10 @@ try {
         } else {
             Assert-Equal $x.Sent 0 "No substitute continuation $scenario"
             Assert-Equal $m.State.RestartCalls 0 "No unsafe restart $scenario"
-            if ($scenario -in @('Aremoved','changedTurn','mutation','changedPath','changedState','noTasksThenB')) {
+            if ($scenario -in @('newerB','olderB','Bappears','scheduledOverride','quota')) {
+                Assert-Equal $testResult.ReasonCode 'OTHER_ACTIVE_TASK' "Active B protected even with a matching event: $scenario"
+            }
+            if ($scenario -in @('Aremoved','changedTurn','mutation','changedPath','changedState','noTasksThenB','Bappears')) {
                 Assert-Equal $m.State.SwitchCalls 1 "Drift after switch $scenario"
                 Assert-True (Read-AutoSwitchLatchFile $params.LatchFilePath).IsLocked "Drift locks $scenario"
             } else {
@@ -1180,6 +1183,134 @@ try {
         Assert-Equal $treeMock.State.SwitchCalls 0 "No switch on drift: $variantTree"
         Assert-Equal $treeMock.State.RestartCalls 0 "No restart on drift: $variantTree"
         Assert-True (!(Test-Path -LiteralPath $treeArgs.LatchFilePath)) "No latch on drift: $variantTree"
+    }
+
+    foreach ($arg in @('resume','resume --last','resume --all','resume -C "C:\mock"','resume unknown',
+                       'resume --last 22222222-2222-4222-8222-222222222222','resume "11111111-1111-4111-8111-111111111111"','')) {
+        $line='codex.exe '+$arg
+        $out=@(Test-CcConflictingCliResumeProcess @([pscustomobject]@{Name='codex.exe';CommandLine=$line}) $target6E4)
+        Assert-Equal $out.Count 1 'Single Boolean conflict signal'
+        Assert-True ($out[0] -is [bool] -and $out[0]) 'Uncertain or same target is a conflict'
+    }
+    Assert-True (!(Test-CcCliRelease @{Pending=$true} {$false})) 'A live child prevents relaunch'
+    Assert-True (!(Test-CcCliRelease @{Pending=$false} {$true})) 'External writer prevents relaunch'
+    Assert-True (!(Test-CcCliRelease @{Pending=$false} {throw 'unknown'})) 'Missing writer evidence prevents relaunch'
+    Assert-True (!(Test-CcCliRelease @{Pending=$false} {$null})) 'Empty writer result prevents relaunch'
+    Assert-True (!(Test-CcCliRelease @{Pending=$false} {$false;$false})) 'Ambiguous writer result prevents relaunch'
+    Assert-True (Test-CcCliRelease @{Pending=$false} {$false}) 'Released and no conflicting writer'
+    foreach ($scenario in @('contextCwd','contextApproval','contextSandbox','lateWork','busyBefore','busyDuring','busyAfter','reserved','noAuto','unknown')) {
+        $m=New-DefaultMocks -ActivePct 5
+        $a=$fakeTask1.PSObject.Copy()
+        $a|Add-Member Cwd 'C:\fake'
+        $a|Add-Member ApprovalPolicy 'on-request'
+        $a|Add-Member SandboxType 'read-only'
+        $cases=@{Calls=0;Checks=0}
+        $params=@{Apply=$true;UnattendedAutoSwitch=$true;AutoContinueTasks=($scenario -ne 'noAuto')
+            ContinuationMode='ExecResume';LatchFilePath=(New-TempLatch)}
+        foreach($p in $m.PSObject.Properties){if($p.Name.EndsWith('Provider')){$params[$p.Name]=$p.Value}}
+        $params.PreRestartTaskProvider={
+            $cases.Calls++
+            $next=$a.PSObject.Copy()
+            $list=@($next)
+            if($cases.Calls -gt 1){
+                switch($scenario){
+                    'contextCwd' {$next.Cwd='C:\changed'}
+                    'contextApproval' {$next.ApprovalPolicy='never'}
+                    'contextSandbox' {$next.SandboxType='workspace-write'}
+                    'lateWork' {$other=$next.PSObject.Copy();$other.ThreadId='33333333-3333-3333-3333-333333333333';$list=@($next,$other)}
+                }
+            }
+            [pscustomobject]@{UnfinishedTasks=$list}
+        }
+        $params.ContinuationCheckProvider={
+            param($targets)
+            $cases.Checks++
+            if($scenario -eq 'reserved'){return 'CONTINUATION_ALREADY_RESERVED'}
+            if($scenario -eq 'unknown'){return $null}
+            if($scenario -eq 'busyBefore' -or ($scenario -eq 'busyDuring' -and $cases.Checks -eq 2) -or
+               ($scenario -eq 'busyAfter' -and $cases.Checks -eq 3)){return 'CLI_WRITER_CONFLICT'}
+            return 'OK'
+        }
+        $resultMock=Invoke-AutoSwitchAndRestartCore @params
+        $why=switch($scenario){
+            'lateWork' {'OTHER_ACTIVE_TASK'}
+            'noAuto' {'OTHER_ACTIVE_TASK'}
+            'reserved' {'CONTINUATION_ALREADY_RESERVED'}
+            'unknown' {'CONTINUATION_PREFLIGHT_FAILED'}
+            default { if ($scenario.StartsWith('busy')) {'CLI_WRITER_CONFLICT'} else {'TASK_CONTEXT_CHANGED'} }
+        }
+        Assert-Equal $resultMock.ReasonCode $why "Failure reason $scenario"
+        Assert-Equal $m.State.SwitchCalls ([int]($scenario -eq 'busyAfter')) "Stop before switch $scenario"
+        Assert-Equal $m.State.RestartCalls 0 "Protect desktop $scenario"
+        Assert-Equal (Read-AutoSwitchLatchFile $params.LatchFilePath).IsLocked ($scenario -eq 'busyAfter') "Latch only after switch $scenario"
+    }
+    # A non-empty string or multi-result pipeline is never affirmative evidence.
+    foreach ($invalid in @('false','true',1,0,$null,@($true,$true))) {
+        Assert-True (!(Test-CcVerifiedFlag ([pscustomobject]@{Flag=$invalid}) 'Flag')) 'Only actual true is affirmative'
+    }
+    Assert-True (!(Test-CcVerifiedFlag @([pscustomobject]@{Flag=$true},[pscustomobject]@{Flag=$true}) 'Flag')) 'Result cardinality is one'
+    Assert-True (!(Test-CcCliRelease @{} {$false})) 'Missing release state blocks relaunch'
+    Assert-True (Test-CcConflictingCliResumeProcess @([pscustomobject]@{Name='codex.exe';CommandLine='codex.exe resume 22222222-2222-4222-8222-222222222222'}) @()) 'An unknown target cannot rule out writer conflicts'
+
+    $bound=$fakeTask1.PSObject.Copy()
+    $bound | Add-Member ExpectedActiveHash '0123456789ab'
+    $boundCopy=@(Confirm-CcTaskPins @($bound) @($fakeTask1))
+    Assert-Equal $boundCopy[0].ExpectedActiveHash '0123456789ab' 'Final pre-close scan keeps original account'
+    $late=$fakeTask1.PSObject.Copy(); $late | Add-Member LimitAccountHash 'abcdef123456'
+    Assert-ThrowsContaining { Confirm-CcTaskPins $boundCopy @($late) } 'TASK_TARGET_CHANGED' 'Final scan blocks different account'
+    Assert-Equal @(Confirm-CcTaskPins @() @() -SkipContinuation $true).Count 0 'SwitchOnly never invents a target'
+
+    foreach ($fault in @('fresh','pctNull','pctString','pctFraction','target','desktop','confirm','pre','invoke','post','restart','writer','multiple','lateWorkAfter')) {
+        $m=New-DefaultMocks -ActivePct 5
+        $params=@{Apply=$true;ConfirmTargetCard=$cardChFull;LatchFilePath=(New-TempLatch)}
+        foreach($p in $m.PSObject.Properties){if($p.Name.EndsWith('Provider')){$params[$p.Name]=$p.Value}}
+        $faultCounter=@{N=0}
+        switch($fault){
+            'fresh' {$m.State.FreshQuota='false'}
+            'pctNull' {$m.State.ActivePct=$null}
+            'pctString' {$m.State.ActivePct='0'}
+            'pctFraction' {$m.State.ActivePct=0.1}
+            'target' {
+                $mapOrig=$params.CandidateMapProvider
+                $params.CandidateMapProvider={param($x) $f=& $mapOrig $x; $f.CandidateRemaining=101; return $f}.GetNewClosure()
+            }
+            'desktop' {$m.State.DesktopRunning='false'}
+            'confirm' {$params.Remove('ConfirmTargetCard'); $m.State.ApproveConfirm='false'}
+            'pre' {$m.State.PreSwitchValid='false'}
+            'invoke' {$m.State.SwitchOk='false'}
+            'post' {$m.State.PostSwitchVerified='false'}
+            'restart' {
+                $params.CodexRestartProvider={ $faultCounter.N++; [pscustomobject]@{RestartVerified='false';NewRootPid=44056;ReasonCode='OK';Detail='uncertain'} }
+            }
+            'writer' {
+                $params.PreRestartTaskProvider={ [pscustomobject]@{UnfinishedTasks=@()} }
+                $params.ContinuationCheckProvider={param($targets) if(!$targets.Count){return 'CLI_WRITER_CONFLICT'};return 'OK'}
+            }
+            'multiple' {
+                $params.AutoContinueTasks=$true; $params.AllowMultipleTasks=$true; $params.ContinuationMode='ExecResume'
+                $other=$fakeTask1.PSObject.Copy();$other.ThreadId='22222222-2222-4222-8222-222222222222'
+                $params.PreRestartTaskProvider={ [pscustomobject]@{UnfinishedTasks=@($fakeTask1,$other)} }
+            }
+            'lateWorkAfter' {
+                $params.AutoContinueTasks=$true
+                $other=$fakeTask1.PSObject.Copy();$other.ThreadId='22222222-2222-4222-8222-222222222222'
+                $params.PreRestartTaskProvider={
+                    $faultCounter.N++;$list=@($fakeTask1)
+                    if ($faultCounter.N -ge 3) { $list+=$other }
+                    [pscustomobject]@{UnfinishedTasks=$list}
+                }
+            }
+        }
+        $faultResult=Invoke-AutoSwitchAndRestartCore @params
+        $afterSwitch=$fault -in @('invoke','post','restart','lateWorkAfter')
+        Assert-Equal $m.State.SwitchCalls ([int]$afterSwitch) "Single or zero switch $fault"
+        Assert-Equal $m.State.RestartCalls 0 "No default restart $fault"
+        Assert-True (!$faultResult.RestartVerified) "No restart claim $fault"
+        Assert-Equal (Read-AutoSwitchLatchFile $params.LatchFilePath).IsLocked $afterSwitch "Latch on uncertainty $fault"
+        if ($fault -eq 'restart') { Assert-Equal $faultCounter.N 1 'One uncertain restart only' }
+        if ($fault -eq 'lateWorkAfter') { Assert-Equal $faultResult.ReasonCode 'OTHER_ACTIVE_TASK' 'Second active task after switch is protected' }
+        if ($fault -eq 'writer') { Assert-Equal $faultResult.ReasonCode 'CLI_WRITER_CONFLICT' 'Detect-only runs respect writers even without unfinished tasks' }
+        if ($fault -eq 'multiple') { Assert-Equal $faultResult.ReasonCode 'CLI_REQUIRES_ONE_TARGET' 'A second target cannot overwrite writer state' }
     }
 
     Write-Output "ALL $($script:PassedAssertions) AUTO-SWITCH-AND-RESTART PIPELINE OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CC SWITCH OR CODEX TOUCHED)."

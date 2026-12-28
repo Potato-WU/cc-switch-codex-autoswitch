@@ -182,6 +182,100 @@ function Assert-CcOwnedTask($Task,[string]$Name,[string]$Exe,[string]$Arguments,
     }
 }
 
+function Get-CcBlockingCodexCliProcesses {
+    param(
+        [AllowEmptyCollection()][object[]]$Processes = $null,
+        [int]$CurrentPid = $PID,
+        [int]$CurrentSessionId = -1
+    )
+    $curSess = if ($CurrentSessionId -ge 0) { $CurrentSessionId } else { [Diagnostics.Process]::GetCurrentProcess().SessionId }
+    $source = if ($null -ne $Processes) {
+        @($Processes)
+    } else {
+        @(Get-CimInstance -ClassName Win32_Process -Filter "Name='codex.exe'" -ErrorAction SilentlyContinue)
+    }
+    $results = [Collections.Generic.List[object]]::new()
+    foreach ($p in $source) {
+        if ($null -eq $p -or -not $p.PSObject.Properties['Name']) { continue }
+        if ([string]$p.Name -ine 'codex.exe') { continue }
+        if (-not $p.PSObject.Properties['ProcessId'] -or $null -eq $p.ProcessId) { continue }
+        $procId = 0
+        try { $procId = [int]$p.ProcessId } catch { continue }
+        if ($procId -le 0 -or $procId -eq $CurrentPid) { continue }
+        if ($p.PSObject.Properties['SessionId'] -and $null -ne $p.SessionId) {
+            $pSess = -1
+            try { $pSess = [int]$p.SessionId } catch { continue }
+            if ($pSess -ne $curSess) { continue }
+        }
+        $cmd = if ($p.PSObject.Properties['CommandLine'] -and $null -ne $p.CommandLine) { [string]$p.CommandLine } else { '' }
+        if ([string]::IsNullOrWhiteSpace($cmd)) { continue }
+        if ($cmd -notmatch '\bresume\b' -or $cmd -match '\bapp-server\b') { continue }
+        $exe = if ($p.PSObject.Properties['ExecutablePath'] -and $null -ne $p.ExecutablePath) { [string]$p.ExecutablePath } else { '' }
+        if (-not [string]::IsNullOrWhiteSpace($exe) -and $exe -match '(?i)[\\/]app-server-daemon[\\/]') { continue }
+        $mode = if ($cmd -match '(?s)\bexec\b.*\bresume\b') { 'EXEC_RESUME' } else { 'INTERACTIVE_RESUME' }
+        $created = if ($p.PSObject.Properties['CreationDate']) { $p.CreationDate } else { $null }
+        $results.Add([pscustomobject]@{
+            ProcessId    = $procId
+            Mode         = $mode
+            CreationDate = $created
+            SessionId    = $curSess
+        })
+    }
+    return $results.ToArray()
+}
+
+function Stop-CcBlockingCodexCliProcesses {
+    param(
+        [AllowEmptyCollection()][object[]]$Processes = $null,
+        [AllowNull()][scriptblock]$StopProcessAction = $null,
+        [int]$CurrentPid = $PID,
+        [int]$CurrentSessionId = -1
+    )
+    $curSess = if ($CurrentSessionId -ge 0) { $CurrentSessionId } else { [Diagnostics.Process]::GetCurrentProcess().SessionId }
+    $targets = @(Get-CcBlockingCodexCliProcesses -Processes $Processes -CurrentPid $CurrentPid -CurrentSessionId $curSess)
+    $stopped = [Collections.Generic.List[int]]::new()
+    $failed  = [Collections.Generic.List[int]]::new()
+    $skipped = 0
+    foreach ($t in $targets) {
+        if ($null -ne $StopProcessAction) {
+            try {
+                & $StopProcessAction $t
+                $stopped.Add([int]$t.ProcessId)
+            } catch {
+                $failed.Add([int]$t.ProcessId)
+            }
+            continue
+        }
+        $proc = Get-Process -Id ([int]$t.ProcessId) -ErrorAction SilentlyContinue
+        if ($null -eq $proc) {
+            $skipped++
+            continue
+        }
+        try {
+            $idOk = ($proc.Id -eq [int]$t.ProcessId) -and ($proc.ProcessName -ieq 'codex') -and ($proc.SessionId -eq $curSess)
+            if ($idOk -and $t.CreationDate -is [datetime]) {
+                $idOk = ([Math]::Abs(($proc.StartTime.ToUniversalTime() - $t.CreationDate.ToUniversalTime()).TotalMilliseconds) -le 10)
+            }
+            if (-not $idOk) {
+                $skipped++
+                continue
+            }
+            Stop-Process -Id ([int]$t.ProcessId) -Force -ErrorAction Stop
+            $stopped.Add([int]$t.ProcessId)
+        } catch {
+            $failed.Add([int]$t.ProcessId)
+        } finally {
+            $proc.Dispose()
+        }
+    }
+    return [pscustomobject]@{
+        FoundCount   = $targets.Count
+        StoppedPids  = $stopped.ToArray()
+        FailedPids   = $failed.ToArray()
+        SkippedCount = $skipped
+    }
+}
+
 if ($LoadFunctionsOnly) {
     return
 }
@@ -217,7 +311,7 @@ $S_OP_LT       = ConvertFrom-CodePoints @(0x003C,0x0020,0x4E25,0x683C,0x5C0F,0x4
 $S_CHK_UL = ConvertFrom-CodePoints @(0x8FBE,0x5230,0x4F7F,0x7528,0x4E0A,0x9650,0x65F6,0x590D,0x6838,0x5F53,0x524D,0x8D26,0x53F7,0x548C,0x989D,0x5EA6)
 $S_LBL_MODE    = ConvertFrom-CodePoints @(0x4EFB,0x52A1,0x63A5,0x7EED,0x6A21,0x5F0F)
 $S_MODE_UI = ConvertFrom-CodePoints @(0x684C,0x9762,0x7AEF,0x539F,0x751F,0x63A5,0x7EED,0xFF08,0x9700,0x9A8C,0x8BC1,0x4F1A,0x8BDD,0x0020,0x0049,0x0044,0xFF09)
-$S_MODE_CLI = ConvertFrom-CodePoints @(0x540E,0x53F0,0x0020,0x0043,0x004C,0x0049,0x0020,0x63A5,0x7EED,0xFF08,0x5524,0x9192,0x4EA4,0x4E92,0x5F0F,0x0020,0x0043,0x004C,0x0049,0x0020,0x5BF9,0x8BDD,0x6846,0xFF0C,0x5E76,0x91CD,0x542F,0x684C,0x9762,0x7AEF,0xFF09)
+$S_MODE_CLI = ConvertFrom-CodePoints @(0x540E,0x53F0,0x0020,0x0043,0x004C,0x0049,0x0020,0x63A5,0x7EED,0xFF08,0x53EA,0x8BFB,0xFF0C,0x9000,0x51FA,0x540E,0x91CD,0x542F,0x684C,0x9762,0x7AEF,0xFF09)
 $S_MODE_NONE   = ConvertFrom-CodePoints @(0x4EC5,0x5207,0x53F7,0x91CD,0x542F,0xFF08,0x4E0D,0x81EA,0x52A8,0x53D1,0x9001,0x63A5,0x7EED,0xFF09)
 $S_CHK_ABORT = ConvertFrom-CodePoints @(0x540C,0x65F6,0x63A5,0x7EED,0x53EF,0x6062,0x590D,0x7684,0x5F02,0x5E38,0x4E2D,0x65AD,0x4EFB,0x52A1)
 $S_CHK_RESTORE = ConvertFrom-CodePoints @(0x7A97,0x53E3,0x6700,0x5C0F,0x5316,0x65F6,0x81EA,0x52A8,0x6062,0x590D)
@@ -235,6 +329,7 @@ $S_BTN_SSTART  = ConvertFrom-CodePoints @(0x542F,0x7528,0x0020,0x002F,0x0020,0x6
 $S_BTN_SSTOP   = ConvertFrom-CodePoints @(0x505C,0x7528,0x5B9A,0x65F6)
 
 $S_GRP_STATE   = ConvertFrom-CodePoints @(0x0034,0x002E,0x0020,0x5B89,0x5168,0x9501,0x5B58,0x4E0E,0x6700,0x8FD1,0x65E5,0x5FD7,0xFF08,0x81EA,0x52A8,0x8F6E,0x8F6C,0x0020,0x2264,0x0031,0x004D,0x0042,0xFF09)
+$S_BTN_STOPCLI = ConvertFrom-CodePoints @(0x5F3A,0x505C,0x0020,0x0043,0x004C,0x0049,0x0020,0x89E3,0x9501)
 $S_BTN_UNLOCK  = ConvertFrom-CodePoints @(0x89E3,0x9664,0x9501,0x5B58)
 $S_BTN_REFRESH = ConvertFrom-CodePoints @(0x5237,0x65B0,0x5168,0x90E8,0x72B6,0x6001)
 $S_OK          = ConvertFrom-CodePoints @(0x64CD,0x4F5C,0x6210,0x529F)
@@ -414,8 +509,13 @@ $grp4.SetBounds(16, 480, 628, 198)
 $form.Controls.Add($grp4)
 
 $lblLatch = New-Object System.Windows.Forms.Label
-$lblLatch.SetBounds(14, 26, 360, 22)
+$lblLatch.SetBounds(14, 26, 245, 22)
 $grp4.Controls.Add($lblLatch)
+
+$btnStopCli = New-Object System.Windows.Forms.Button
+$btnStopCli.Text = $S_BTN_STOPCLI
+$btnStopCli.SetBounds(264, 22, 114, 28)
+$grp4.Controls.Add($btnStopCli)
 
 $btnUnlock = New-Object System.Windows.Forms.Button
 $btnUnlock.Text = $S_BTN_UNLOCK
@@ -604,6 +704,43 @@ $btnSStop.Add_Click({
         Assert-CcOwnedTask $existing $TaskName $taskExe $actionArgs $taskOwner
         Disable-ScheduledTask -InputObject $existing -ErrorAction Stop | Out-Null
         Refresh-AllStatus
+    } catch {
+        Refresh-AllStatus
+        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, $S_ERR)
+    }
+})
+
+$btnStopCli.Add_Click({
+    try {
+        $found = @(Get-CcBlockingCodexCliProcesses)
+        if ($found.Count -eq 0) {
+            [void][System.Windows.Forms.MessageBox]::Show(
+                'No active codex resume CLI process was found. Click Retry in Codex Desktop (or restart Codex Desktop if a shared daemon lease still holds the banner).',
+                $S_TITLE,
+                'OK',
+                'Information'
+            )
+            return
+        }
+        $pidList = (@($found | ForEach-Object { [string]$_.ProcessId + ' (' + [string]$_.Mode + ')' })) -join ', '
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            ("Stop $($found.Count) codex resume CLI process(es): $pidList ?`r`nDesktop and app-server processes will NOT be stopped."),
+            $S_TITLE,
+            'YesNo',
+            'Warning',
+            'Button2'
+        )
+        if ($answer -ne 'Yes') { return }
+        $res = Stop-CcBlockingCodexCliProcesses
+        $cfg = Read-CcAutoSwitchConfig -ConfigPath $ConfigPath
+        Write-CcRotatedLog -LogPath $LogPath -Tag 'CLI_FORCE_STOPPED' -Message ("found=$($res.FoundCount) stopped=$($res.StoppedPids -join ',') failed=$($res.FailedPids -join ',') skipped=$($res.SkippedCount)") -MaxLogBytes $cfg.MaxLogBytes
+        Refresh-AllStatus
+        [void][System.Windows.Forms.MessageBox]::Show(
+            ("Stopped=$($res.StoppedPids.Count), Failed=$($res.FailedPids.Count), Skipped=$($res.SkippedCount).`r`nReturn to Codex Desktop and click Retry on the locked thread."),
+            $S_OK,
+            'OK',
+            'Information'
+        )
     } catch {
         Refresh-AllStatus
         [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, $S_ERR)

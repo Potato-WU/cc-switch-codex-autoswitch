@@ -331,7 +331,7 @@ try {
             param($t,$m,$pr)
             $line = & $mkEv -Ts '2026-12-27T16:11:05.000Z' -PayloadType 'task_started' -TurnId 'turn-resumed-3'
             Add-Content -LiteralPath $t.RolloutPath -Value $line -Encoding UTF8
-            return [pscustomobject]@{ InvokedOk = $true; Detail = 'resumed' }
+            return [pscustomobject]@{ InvokedOk = $true; NewTurnId='turn-resumed-3'; Detail = 'resumed' }
         }.GetNewClosure())
     Assert-Equal $r3D.Status 'CONTINUATION_VERIFIED' '3D: rollout-verified continuation succeeds'
     Assert-True $r3D.SessionContinuationVerified '3D: SessionContinuationVerified=true with real rollout proof'
@@ -366,7 +366,7 @@ try {
                 for ($k = 0; $k -lt 160; $k++) { $swBig.WriteLine($padLine) }
                 $swBig.WriteLine((& $mkEv -Ts '2026-12-27T16:12:00.000Z' -PayloadType 'task_complete' -TurnId 'turn-big-new'))
             } finally { $swBig.Dispose() }
-            return [pscustomobject]@{ InvokedOk = $true; Detail = 'big resumed turn completed' }
+            return [pscustomobject]@{ InvokedOk = $true; NewTurnId='turn-big-new'; Detail = 'big resumed turn completed' }
         }.GetNewClosure())
     Assert-Equal $r3F.Status 'CONTINUATION_VERIFIED' '3F: >600KB completed resumed turn must verify via LastCompletedTurnId'
     Assert-True $r3F.SessionContinuationVerified '3F: SessionContinuationVerified=true'
@@ -405,7 +405,7 @@ try {
         -ResumeExecutor ({
             param($t,$m,$pr)
             Add-Content -LiteralPath $t.RolloutPath -Value (& $mkEv -Ts '2026-12-27T16:11:20.000Z' -PayloadType 'task_started' -TurnId 'turn-ul-ok') -Encoding UTF8
-            return [pscustomobject]@{ InvokedOk = $true; Detail = 'started cleanly on new account' }
+            return [pscustomobject]@{ InvokedOk = $true; NewTurnId='turn-ul-ok'; Detail = 'started cleanly on new account' }
         }.GetNewClosure())
     Assert-Equal $r3H.Status 'CONTINUATION_VERIFIED' '3H: FAILED_USAGE_LIMIT thread verifies when new turn starts cleanly'
     Assert-True $r3H.SessionContinuationVerified '3H: SessionContinuationVerified=true'
@@ -917,7 +917,8 @@ try {
     Assert-Equal (Resolve-CcScopedInputStamp 100 150 200 -1 5001 5002 @(500)) -1L 'Uncertain input remains blocked'
     Assert-Equal (Resolve-CcScopedInputStamp 100 150 100 100 5001 5002 @(500)) -1L 'Clock wrap cannot restore authorization'
     # Exercise the same mandatory guard as the live path, with synthetic samples only.
-    Assert-True ((Get-Command Invoke-LiveCodexDesktopUiResume).Parameters.ContainsKey('StrictInputGuard')) 'Live sender exposes opt-in StrictInputGuard (default off for mouse/focus jitter)'
+    Assert-True (!(Get-Command Invoke-LiveCodexDesktopUiResume).Parameters.ContainsKey('StrictInputGuard')) 'Input guard has no opt-out'
+    Assert-True ((Get-Command Invoke-LiveCodexDesktopUiResume).Definition.Contains('Update-CcInputGuard -State $stateBox -Sample (Get-CcDesktopInputSample)')) 'Live sender always collects a guarded input sample'
     Assert-True (!(Get-Command Resolve-CcLiveInputStamp).Parameters.ContainsKey('EnforceInputStamp')) 'Input samples cannot be bypassed'
     foreach ($row in @(
         @('target',500,888,500,888,150,150),
@@ -1172,7 +1173,7 @@ try {
     Assert-True (!(Test-RolloutShowsNewResumedTurn $fakeTask $changedPath $restartUtc).Verified) 'Another client cannot prove this attempt'
 
     # ==============================================================================
-    # Group: Interactive CLI Dialog Wake-up Helpers (ExecResume enhancement)
+    # Automatic read-only CLI and explicit interactive entry point
     # ==============================================================================
     Assert-Equal (Format-Win32CommandLineArg 'plain') 'plain' 'Win32 arg plain'
     Assert-Equal (Format-Win32CommandLineArg '') '""' 'Win32 arg empty'
@@ -1197,33 +1198,48 @@ try {
         FileLength       = 100L
     }
     $cliPrompt = -join @([char]0x7EE7, [char]0x7EED, [char]0x5B8C, [char]0x6210, [char]0x4EFB, [char]0x52A1)
-    $wtSpec = Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\Program Files\Codex\codex.exe' -Task $cliTask -PromptText $cliPrompt -WindowsTerminalExe 'C:\Tools\wt.exe' -SkipTerminalPathCheck
-    Assert-Equal $wtSpec.LauncherKind 'WindowsTerminal' 'Prefers wt.exe when available and safe'
-    Assert-Equal $wtSpec.WindowTitle 'Codex CLI - 019a0000' 'Stable ASCII CLI window title'
-    Assert-True ($wtSpec.Arguments.Contains('-w new -d ') -and $wtSpec.Arguments.Contains('resume -C ') -and $wtSpec.Arguments.Contains($cliTid)) 'wt args include resume -C and exact thread id'
-    Assert-True ($wtSpec.Arguments.Contains('--suppressApplicationTitle')) 'wt args lock window title with --suppressApplicationTitle'
-    Assert-True (-not $wtSpec.Arguments.Contains('dangerously-bypass')) 'Never uses bypass flag'
-
-    $fbNoWt = Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\Program Files\Codex\codex.exe' -Task $cliTask -PromptText $cliPrompt -WindowsTerminalExe ''
-    Assert-Equal $fbNoWt.LauncherKind 'DirectConsole' 'Falls back to DirectConsole without wt.exe'
-
-    $fbSemi = Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\Program Files\Codex\codex.exe' -Task $cliTask -PromptText 'continue;echo hi' -WindowsTerminalExe 'C:\Tools\wt.exe' -SkipTerminalPathCheck
-    Assert-Equal $fbSemi.LauncherKind 'DirectConsole' 'Semicolon prompt falls back to DirectConsole to prevent wt splitting'
-
-    $badCliDir = Join-Path $tempRoot 'cli;semi'
-    [void][IO.Directory]::CreateDirectory($badCliDir)
-    $cliTaskSemiDir = $cliTask.PSObject.Copy()
-    $cliTaskSemiDir.Cwd = $badCliDir
-    $fbSemiDir = Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\Program Files\Codex\codex.exe' -Task $cliTaskSemiDir -PromptText $cliPrompt -WindowsTerminalExe 'C:\Tools\wt.exe' -SkipTerminalPathCheck
-    Assert-Equal $fbSemiDir.LauncherKind 'DirectConsole' 'Semicolon Cwd falls back to DirectConsole'
-
-    $threwDash = $false; try { [void](Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\codex.exe' -Task $cliTask -PromptText '-bad') } catch { $threwDash = $true }
-    Assert-True $threwDash 'Dash-prefixed prompt rejected'
-    $threwNl = $false; try { [void](Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\codex.exe' -Task $cliTask -PromptText "line1`nline2") } catch { $threwNl = $true }
-    Assert-True $threwNl 'Multiline prompt rejected'
-    $cliTaskBadTid = $cliTask.PSObject.Copy(); $cliTaskBadTid.ThreadId = 'not-a-uuid'
-    $threwTid = $false; try { [void](Build-CodexInteractiveCliLaunchSpec -CodexExe 'C:\codex.exe' -Task $cliTaskBadTid -PromptText $cliPrompt) } catch { $threwTid = $true }
-    Assert-True $threwTid 'Invalid thread id rejected'
+    $synthExe = 'C:\Program Files\Codex\codex.exe'
+    $autoSpec = Build-CcCliSpec $synthExe $cliTask $cliPrompt
+    Assert-Equal $autoSpec.FilePath $synthExe 'Only the direct CLI is used'
+    Assert-Equal $autoSpec.WorkingDirectory $cliDir 'Exact working directory preserved'
+    Assert-Equal $autoSpec.Arguments ("-a never -s read-only exec resume --skip-git-repo-check $cliTid -") 'Automatic mode is non-interactive, read-only, with full thread ID and stdin'
+    Assert-True ($autoSpec.RedirectInput -and !$autoSpec.Interactive -and !$autoSpec.Arguments.Contains($cliPrompt)) 'Prompt kept off automatic command line'
+    $manualSpec = Build-CcCliSpec $synthExe $cliTask $cliPrompt -InteractiveCli
+    Assert-Equal $manualSpec.Arguments ("-a never -s read-only resume --no-daemon $cliTid " + $cliPrompt) 'Manual interactive mode is separate, read-only, and uses --no-daemon'
+    Assert-True ($manualSpec.Interactive -and !$manualSpec.RedirectInput) 'Manual mode has console input'
+    $otherCliTid = '019a0000-0000-7000-8000-000000000ffe'
+    Assert-True (Test-CcConflictingCliResumeProcess -Processes @([pscustomobject]@{ Name='codex.exe'; CommandLine=("codex.exe -a never -s read-only resume --no-daemon $cliTid prompt") }) -TargetTasks @($cliTask)) 'Same-thread resume --no-daemon detected as conflict'
+    Assert-True (-not (Test-CcConflictingCliResumeProcess -Processes @([pscustomobject]@{ Name='codex.exe'; CommandLine=("codex.exe -a never -s read-only resume --no-daemon $otherCliTid prompt") }) -TargetTasks @($cliTask))) 'Different-thread resume --no-daemon allowed to coexist'
+    $withSemi = $cliTask.PSObject.Copy()
+    $withSemi.Cwd = Join-Path $tempRoot 'space ; project'
+    [void][IO.Directory]::CreateDirectory($withSemi.Cwd)
+    $semiSpec = Build-CcCliSpec $synthExe $withSemi 'continue;echo hi'
+    Assert-Equal $semiSpec.WorkingDirectory $withSemi.Cwd 'Special directory characters remain literal'
+    Assert-Equal $semiSpec.Arguments $autoSpec.Arguments 'No prompt or directory interpolation'
+    foreach ($sourceSandbox in @('read-only','workspace-write','danger-full-access')) {
+        foreach ($sourcePolicy in @('never','on-request','on-failure','untrusted')) {
+            $alternate = $cliTask.PSObject.Copy()
+            $alternate.SandboxType=$sourceSandbox; $alternate.ApprovalPolicy=$sourcePolicy
+            Assert-Equal (Build-CcCliSpec $synthExe $alternate $cliPrompt).Arguments $autoSpec.Arguments 'Source cannot elevate automatic CLI'
+            Assert-Equal (Build-CcCliSpec $synthExe $alternate $cliPrompt -InteractiveCli).Arguments $manualSpec.Arguments 'Source cannot elevate manual CLI'
+        }
+    }
+    foreach ($badPrompt in @('-bad',"line1`nline2",' ',"x`0y")) {
+        $rejected=$false
+        try { [void](Build-CcCliSpec $synthExe $cliTask $badPrompt) } catch { $rejected=$true }
+        Assert-True $rejected 'Unsafe prompt rejected'
+    }
+    foreach ($badKey in @('ThreadId','Cwd','ApprovalPolicy','SandboxType','UnfinishedTurnId')) {
+        $invalidTask=$cliTask.PSObject.Copy(); $invalidTask.$badKey=''
+        $rejected=$false
+        try { [void](Build-CcCliSpec $synthExe $invalidTask $cliPrompt) } catch { $rejected=$true }
+        Assert-True $rejected ("Missing $badKey rejected")
+    }
+    foreach ($badExe in @('relative\codex.exe','C:\app\other.exe','C:\app\codex.exe"')) {
+        $rejected=$false
+        try { [void](Build-CcCliSpec $badExe $cliTask $cliPrompt) } catch { $rejected=$true }
+        Assert-True $rejected 'Invalid CLI executable rejected'
+    }
 
     $cliPolls = @{ N = 0 }
     $cliOk = Wait-CodexInteractiveCliTurnStart -Task $cliTask -RestartCompletedAtUtc $restartUtc -TimeoutSec 5 -PollIntervalMs 1 -RolloutStateProvider {
@@ -1260,7 +1276,7 @@ try {
     $cliTaskCore | Add-Member -NotePropertyName CwdLeaf -NotePropertyValue 'cli_work' -Force
     foreach ($cliCode in @('CLI_DIALOG_START_UNVERIFIED', 'CLI_DIALOG_EXITED_EARLY', 'CLI_DIALOG_TURN_ERROR')) {
         $cliStPre = [pscustomobject]@{
-            ThreadId=$cliTid; RolloutPath=$cliTaskCore.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'
+            ThreadId=$cliTid; RolloutPath=$cliTaskCore.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'; Cwd=$cliDir; SandboxType='workspace-write'; ApprovalPolicy='never'
             UnfinishedTurnId=$cliTaskCore.UnfinishedTurnId; LastStartedTurnId=$cliTaskCore.UnfinishedTurnId
             LastStartedTsUtc=$restartUtc.AddSeconds(-10); LastCompletedTurnId=''; LastCompletedTsUtc=$null
             LastEventTimestampUtc=$restartUtc.AddSeconds(-10); FileLength=100L; LastTurnAbortedError=''
@@ -1283,13 +1299,13 @@ try {
         -PreRestartTasks @($cliTaskCore) `
         -RestartCompletedAtUtc $restartUtc `
         -ResumeTasks `
-        -ContinuationMode 'ExecResume' `
+        -ContinuationMode 'ExecResume' -InteractiveCli `
         -RolloutStateProvider ({
             param($p)
             $cliPollCore.N++
             if ($cliPollCore.N -eq 1) {
                 return [pscustomobject]@{
-                    ThreadId=$cliTid; RolloutPath=$cliTaskCore.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'
+                    ThreadId=$cliTid; RolloutPath=$cliTaskCore.RolloutPath; Originator='Codex Desktop'; State='IN_PROGRESS'; Cwd=$cliDir; SandboxType='workspace-write'; ApprovalPolicy='never'
                     UnfinishedTurnId=$cliTaskCore.UnfinishedTurnId; LastStartedTurnId=$cliTaskCore.UnfinishedTurnId
                     LastStartedTsUtc=$restartUtc.AddSeconds(-10); LastCompletedTurnId=''; LastCompletedTsUtc=$null
                     LastEventTimestampUtc=$restartUtc.AddSeconds(-10); FileLength=100L; LastTurnAbortedError=''
@@ -1303,14 +1319,126 @@ try {
                 FileLength=200L; LastTurnAbortedError=''
             }
         }.GetNewClosure()) `
-        -ResumeExecutor ({ param($t, $m, $pr) return [pscustomobject]@{ InvokedOk=$true; ReasonCode='OK'; CliWindowTitle='Codex CLI - 019a0000'; CliProcessId=5678; Detail='OK:synth' } }.GetNewClosure())
+        -ResumeExecutor ({ param($t, $m, $pr) return [pscustomobject]@{ InvokedOk=$true; NewTurnId='019a0000-0000-7000-8000-00000000aaaa'; ReasonCode='OK'; CliWindowTitle='Codex CLI - 019a0000'; CliProcessId=5678; Detail='OK:synth' } }.GetNewClosure())
     Assert-True $coreCliOk.SessionContinuationVerified 'Verified ExecResume succeeds'
     Assert-Equal $coreCliOk.TaskReports[0].CliWindowTitle 'Codex CLI - 019a0000' 'Verified ExecResume keeps CliWindowTitle'
     Assert-Equal $coreCliOk.TaskReports[0].CliProcessId 5678 'Verified ExecResume keeps CliProcessId'
 
-    # Show-CodexCliDialogWindow accepts -ProcessId and returns false cleanly on missing window
-    Assert-True ((Get-Command Show-CodexCliDialogWindow).Parameters.ContainsKey('ProcessId')) 'Show-CodexCliDialogWindow supports -ProcessId fallback'
-    Assert-True (-not (Show-CodexCliDialogWindow -TitlePrefix 'Codex CLI - __NONEXISTENT_TITLE_9999__' -ProcessId 0)) 'Show-CodexCliDialogWindow returns false when title missing and pid 0'
+    $execBody = (Get-Command Invoke-LiveCodexResumeExecutor).Definition
+    Assert-True ($execBody -notmatch 'Show-CodexCliDialogWindow|EnumWindows|SetForegroundWindow|wt\.exe') 'No CLI window enumeration or focus stealing'
+    Assert-True ($execBody.Contains('Wait-CcReadOnlyCli') -and $execBody.Contains('RedirectStandardInput = $true')) 'Live default uses bounded wait and redirected input'
+    $synthRunning = $cliStPre.PSObject.Copy()
+    $synthRunning.LastStartedTurnId='turn-new'; $synthRunning.UnfinishedTurnId='turn-new'
+    $synthRunning.LastStartedTsUtc=$restartUtc.AddSeconds(1); $synthRunning.LastEventTimestampUtc=$restartUtc.AddSeconds(1)
+    $synthRunning.FileLength=200L
+    $synthDone = $synthRunning.PSObject.Copy()
+    $synthDone.State='COMPLETED'; $synthDone.UnfinishedTurnId=''; $synthDone.FileLength=300L
+    $synthDone.LastCompletedTurnId='turn-new'; $synthDone.LastCompletedTsUtc=$restartUtc.AddSeconds(2)
+    $synthDone.LastEventTimestampUtc=$synthDone.LastCompletedTsUtc
+    foreach ($scenario in @('ok','wrong-turn','running','missing','wrong-file','foreign','exit','timeout','bad-exit','wrong-order','old-start','changed-start','uncertain')) {
+        $synthFinal=$synthDone.PSObject.Copy(); $synthWait=@{N=0}; $synthWriter=@{Pending=$true}
+        $synthTimeout=2
+        switch ($scenario) {
+            'wrong-turn' { $synthFinal.LastStartedTurnId='other'; $synthFinal.LastCompletedTurnId='other' }
+            'running'    { $synthFinal=$synthRunning }
+            'missing'    { $synthFinal=$null }
+            'wrong-file' { $synthFinal.RolloutPath+='-other' }
+            'foreign'    { $synthFinal.ThreadId='019a0000-0000-7000-8000-00000000bbbc' }
+            'timeout'    { $synthTimeout=0 }
+            'wrong-order'{ $synthFinal.LastCompletedTsUtc=$restartUtc }
+            'old-start'  { $synthFinal.LastStartedTsUtc=$restartUtc.AddSeconds(-1) }
+            'changed-start' { $synthFinal.LastStartedTurnId='other' }
+        }
+        $waitResult=Wait-CcReadOnlyCli -Task $cliTaskCore -StartedUtc $restartUtc -Writer $synthWriter `
+            -WaitExit { param($ms) $synthWait.N++; if ($scenario -eq 'uncertain') {return 'unknown'}; return ($synthWait.N -ge 2) } `
+            -ReadExitCode { if ($scenario -eq 'exit') {return 1}; if ($scenario -eq 'bad-exit') {return '0'}; return 0 } `
+            -ReadRollout { param($p) if ($synthWait.N -eq 1) {return $synthRunning}; return $synthFinal } `
+            -TimeoutSec $synthTimeout -PollMs 0
+        Assert-Equal $waitResult.InvokedOk ($scenario -eq 'ok') ("Exit and complete proof $scenario")
+        Assert-Equal $synthWriter.Pending ($scenario -in @('timeout','uncertain')) ("Pending writer $scenario")
+        Assert-Equal $waitResult.WriterReleased (!$synthWriter.Pending) ("Release evidence $scenario")
+        if ($scenario -eq 'ok') { Assert-Equal $waitResult.NewTurnId 'turn-new' 'Completed ID bound' }
+    }
+    foreach ($scenario in @('ok','missing-id','different-id','missing-release','busy','string-release','running','mismatch','Cwd','SandboxType','ApprovalPolicy')) {
+        $synthBefore=$cliStPre.PSObject.Copy(); $synthAfter=$synthDone.PSObject.Copy()
+        $synthReply=[pscustomobject]@{InvokedOk=$true;NewTurnId='turn-new';WriterReleased=$true}
+        $synthCalls=@{Read=0;Send=0}; $synthReceipt=Join-Path $tempRoot ('cli-proof-'+$scenario)
+        $preChanged=$scenario -in @('Cwd','SandboxType','ApprovalPolicy')
+        if ($preChanged) { $synthBefore.$scenario='changed' }
+        switch ($scenario) {
+            'missing-id' { $synthReply.PSObject.Properties.Remove('NewTurnId') }
+            'different-id' { $synthReply.NewTurnId='different' }
+            'missing-release' { $synthReply.PSObject.Properties.Remove('WriterReleased') }
+            'busy' { $synthReply.WriterReleased=$false }
+            'string-release' { $synthReply.WriterReleased='true' }
+            'running' { $synthAfter=$synthRunning }
+            'mismatch' { $synthAfter.LastStartedTurnId='different' }
+        }
+        $synthArgs=@{PreRestartTasks=@($cliTaskCore);RestartCompletedAtUtc=$restartUtc;ResumeTasks=$true;ContinuationMode='ExecResume';ReceiptRoot=$synthReceipt
+            RolloutStateProvider={param($p) $synthCalls.Read++; if ($synthCalls.Read -eq 1) {return $synthBefore}; return $synthAfter}
+            ResumeExecutor={param($t,$m,$pr) $synthCalls.Send++; return $synthReply}}
+        $synthResult=Invoke-CodexTaskContinuationCore @synthArgs
+        Assert-Equal $synthResult.SessionContinuationVerified ($scenario -eq 'ok') ("Core proof $scenario")
+        Assert-Equal $synthCalls.Send ([int](!$preChanged)) ("Preflight count $scenario")
+        if (!$preChanged) {
+            $synthCalls.Read=0
+            $secondRun=Invoke-CodexTaskContinuationCore @synthArgs
+            Assert-Equal $secondRun.ReasonCode 'CONTINUATION_ALREADY_RESERVED' ("No retry after $scenario")
+            Assert-Equal $synthCalls.Send 1 ("Single attempt $scenario")
+        }
+    }
+    # Whole-turn proofs must survive a second read and must not accept late completions alone.
+    foreach ($caseName in @('ok','preLaunch','mismatch','clock','no-start','closed-active','other-active')) {
+        $proofState = $synthDone.PSObject.Copy()
+        switch($caseName) {
+            'preLaunch' { $proofState.LastStartedTsUtc=$restartUtc.AddSeconds(-1) }
+            'mismatch' { $proofState.LastCompletedTurnId='other-turn' }
+            'clock' { $proofState.LastCompletedTsUtc=$restartUtc }
+            'no-start' { $proofState.LastStartedTurnId=''; $proofState.LastStartedTsUtc=$null }
+            'closed-active' { $proofState.State='IN_PROGRESS'; $proofState.UnfinishedTurnId='turn-new' }
+            'other-active' { $proofState=$synthRunning.PSObject.Copy(); $proofState.UnfinishedTurnId='other-turn' }
+        }
+        $proofRes=Test-RolloutShowsNewResumedTurn $cliTaskCore $proofState $restartUtc
+        Assert-Equal $proofRes.Verified ($caseName -ceq 'ok') "Only matching post-launch starts prove a new turn $caseName"
+    }
+    $outerState=@{Sends=0}
+    $outerArgs=@{PreRestartTasks=@($cliTaskCore);RestartCompletedAtUtc=$restartUtc;ResumeTasks=$true;ContinuationMode='ExecResume'
+        RolloutStateProvider={param($p) return $synthRunning}
+        ResumeExecutor={param($t,$m,$pr) $outerState.Sends++; throw 'unexpected execution'}}
+    $externalResult=Invoke-CodexTaskContinuationCore @outerArgs
+    Assert-True (!$externalResult.SessionContinuationVerified -and $externalResult.ReasonCode -ceq 'CLI_EXTERNAL_TURN') 'External start cannot complete this CLI invocation'
+    Assert-Equal $outerState.Sends 0 'No external task duplicate'
+    $outerArgs.PreRestartTasks=@($cliTaskCore,$cliTaskCore)
+    $outerArgs.AllowMultipleTasks=$true
+    foreach ($interactiveMode in @($true,$false)) {
+        $caught=$false
+        try { [void](Invoke-CodexTaskContinuationCore @outerArgs -InteractiveCli:$interactiveMode) }
+        catch { $caught=$_.Exception.Message -cin @('CLI_REQUIRES_ONE_TARGET','INTERACTIVE_CLI_REQUIRES_ONE_EXPLICIT_EXEC_RESUME') }
+        Assert-True $caught 'Multiple CLI writers refused before any launch'
+    }
+    Assert-Equal $outerState.Sends 0 'No second CLI launched'
+    $dupRoot=Join-Path $tempRoot 'dupe-rollouts'
+    [void][IO.Directory]::CreateDirectory($dupRoot)
+    foreach ($f in @('rollout-a.jsonl','rollout-b.jsonl')) {
+        $meta=@{type='session_meta';payload=@{id=$cliTid;originator='Codex Desktop';cwd=$cliDir}}|ConvertTo-Json -Compress
+        $eventLine=New-EvLine -Ts '2026-12-27T16:05:00.000Z' -PayloadType task_started -TurnId 'one'
+        $ctx=@{type='turn_context';payload=@{turn_id='one';cwd=$cliDir;approval_policy='never';sandbox_policy=@{type='read-only'}}}|ConvertTo-Json -Depth 4 -Compress
+        $dupPath=Join-Path $dupRoot $f
+        [IO.File]::WriteAllLines($dupPath,@($meta,$eventLine,$ctx),[Text.UTF8Encoding]::new($false))
+        [IO.File]::SetLastWriteTimeUtc($dupPath,$nowUtc)
+    }
+    $dupScan=Find-InterruptedCodexDesktopTasks -SessionsRoot $dupRoot -ReferenceNowUtc $nowUtc
+    Assert-Equal $dupScan.Status 'SCAN_INCOMPLETE' 'Two live rollout files for one thread do not resolve by timestamp'
+    $ctxTest=Get-CodexRolloutLifecycleState $dupPath
+    Assert-True (Test-CcExecContext $ctxTest) 'Matching same-turn context available'
+    $otherStart=New-EvLine -Ts '2026-12-27T16:06:00.000Z' -PayloadType task_started -TurnId 'two'
+    [IO.File]::AppendAllText($dupPath,$otherStart+[Environment]::NewLine)
+    $changedCtx=Get-CodexRolloutLifecycleState $dupPath
+    Assert-True (!(Test-CcExecContext $changedCtx)) 'A new turn cannot inherit old sandbox or approval evidence'
+    [IO.File]::AppendAllText($dupPath,$ctx+[Environment]::NewLine)
+    Assert-True (!(Test-CcExecContext (Get-CodexRolloutLifecycleState $dupPath))) 'A late old context cannot authorize another turn'
+    $paired=Get-CodexRolloutLifecycleState $fBigComplete
+    Assert-Equal $paired.LastStartedTurnId 'turn-big-new' 'Completed turn reads beyond first small tail for start evidence'
 
     Write-Output "ALL $($script:PassedAssertions) STAGE-3 TASK CONTINUATION OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CODEX SESSIONS TOUCHED)."
     exit 0

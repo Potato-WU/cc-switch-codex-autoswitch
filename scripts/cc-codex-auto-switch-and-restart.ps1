@@ -118,34 +118,30 @@ function Test-CcTaskEvent {
     return $Key -ceq (Get-CcLimitEventKey $Task.ThreadId $Task.UnfinishedTurnId $eventTime)
 }
 
-function Test-CcConflictingCliResumeProcess {
-    param(
-        [AllowEmptyCollection()][object[]]$Processes = @(),
-        [AllowEmptyCollection()][object[]]$TargetTasks = @()
-    )
-    $targetIds = [Collections.Generic.List[string]]::new()
-    foreach ($t in @($TargetTasks)) {
-        if ($null -eq $t -or -not $t.PSObject.Properties['ThreadId']) { continue }
-        $tid = [string]$t.ThreadId
-        $parsed = [guid]::Empty
-        if ($tid.Length -eq 36 -and [guid]::TryParseExact($tid, 'D', [ref]$parsed) -and $parsed -ne [guid]::Empty) {
-            $targetIds.Add($tid)
-        }
+function Assert-CcNoOtherWork([object[]]$Selected,[object[]]$Current) {
+    foreach ($active in $Current) {
+        if ($active.State -cne 'IN_PROGRESS') { continue }
+        $matchesTarget = @($Selected | Where-Object {
+            $_.ThreadId -ieq $active.ThreadId -and $_.UnfinishedTurnId -ceq $active.UnfinishedTurnId -and
+            $_.RolloutPath -ieq $active.RolloutPath
+        })
+        if ($matchesTarget.Count -ne 1) { throw 'OTHER_ACTIVE_TASK' }
     }
-    foreach ($p in @($Processes)) {
-        if ($null -eq $p -or -not $p.PSObject.Properties['Name']) { continue }
-        if ([string]$p.Name -ine 'codex.exe') { continue }
-        $cmd = if ($p.PSObject.Properties['CommandLine'] -and $null -ne $p.CommandLine) { [string]$p.CommandLine } else { '' }
-        if ([string]::IsNullOrWhiteSpace($cmd)) { return $true }
-        if ($cmd -match '\bexec\b.*\bresume\b') { return $true }
-        if ($cmd -match '\bresume\b') {
-            foreach ($tid in $targetIds) {
-                $pat = '(?i)(?:^|[\s"''])' + [regex]::Escape($tid) + '(?:[\s"'']|$)'
-                if ($cmd -match $pat) { return $true }
-            }
-        }
-    }
-    return $false
+}
+
+function Assert-CcContinuationReady([scriptblock]$Check,[object[]]$Targets) {
+    if ($null -eq $Check) { return }
+    $result = & $Check $Targets
+    if ($result -isnot [string] -or $result -cnotin @('OK','CLI_WRITER_CONFLICT',
+        'CONTINUATION_ALREADY_RESERVED','UNVERIFIED_CONTEXT','CLI_UNAVAILABLE')) { throw 'CONTINUATION_PREFLIGHT_FAILED' }
+    if ($result -cne 'OK') { throw $result }
+}
+
+function Get-CcSafeTaskCode([string]$Failure,[string]$Fallback) {
+    if ($Failure -cin @('OTHER_ACTIVE_TASK','CLI_WRITER_CONFLICT','CONTINUATION_ALREADY_RESERVED',
+        'UNVERIFIED_CONTEXT','CLI_UNAVAILABLE','CONTINUATION_PREFLIGHT_FAILED','TRIGGER_TARGET_UNPROVEN',
+        'TASK_CONTEXT_CHANGED')) { return $Failure }
+    return $Fallback
 }
 
 function Read-CcTaskSnapshot([scriptblock]$Provider,[string]$EventKey='') {
@@ -182,19 +178,26 @@ function Copy-CcTaskPin($Task) {
 
 function Confirm-CcTaskPins {
     param([object[]]$Pins,[object[]]$Current,[bool]$SkipContinuation=$false,[string]$ExpectedAccount='')
+    Assert-CcNoOtherWork $Pins $Current
     if ($SkipContinuation) { return }
     if ($Pins.Count -eq 0 -and $Current.Count -ne 0) { throw 'TASK_TARGET_CHANGED' }
     foreach ($pin in $Pins) {
         $sameThread = @($Current | Where-Object { $_.ThreadId -ieq $pin.ThreadId })
         if ($sameThread.Count -ne 1) { throw 'TASK_TARGET_CHANGED' }
         $candidate = $sameThread[0]
+        if (!(Test-CcSameExecContext $pin $candidate)) { throw 'TASK_CONTEXT_CHANGED' }
+        $boundAccount = $ExpectedAccount
+        if ($pin.PSObject.Properties['ExpectedActiveHash'] -and $pin.ExpectedActiveHash) {
+            if ($boundAccount -and $boundAccount -cne $pin.ExpectedActiveHash) { throw 'TASK_TARGET_CHANGED' }
+            $boundAccount = [string]$pin.ExpectedActiveHash
+        }
         if (![string]::Equals($candidate.UnfinishedTurnId,$pin.UnfinishedTurnId,[StringComparison]::Ordinal) -or
             ![string]::Equals($candidate.RolloutPath,$pin.RolloutPath,[StringComparison]::OrdinalIgnoreCase) -or
             ($pin.PSObject.Properties['FileLength'] -and $candidate.FileLength -lt $pin.FileLength)) {
             throw 'TASK_TARGET_CHANGED'
         }
-        if ($ExpectedAccount -and $candidate.PSObject.Properties['LimitAccountHash'] -and $candidate.LimitAccountHash -and
-            $candidate.LimitAccountHash -cne $ExpectedAccount) { throw 'TASK_TARGET_CHANGED' }
+        if ($boundAccount -and $candidate.PSObject.Properties['LimitAccountHash'] -and $candidate.LimitAccountHash -and
+            $candidate.LimitAccountHash -cne $boundAccount) { throw 'TASK_TARGET_CHANGED' }
         if ($candidate.State -ceq $pin.State) {
             if ($pin.State -ceq 'IN_PROGRESS' -and $pin.PSObject.Properties['LastStartedTsUtc'] -and
                 $pin.LastStartedTsUtc -is [datetime] -and $pin.LastStartedTsUtc -ne $candidate.LastStartedTsUtc) {
@@ -223,7 +226,7 @@ function Confirm-CcTaskPins {
             throw 'TASK_TARGET_CHANGED'
         }
         $copy = Copy-CcTaskPin $candidate
-        if ($ExpectedAccount) { $copy | Add-Member -NotePropertyName ExpectedActiveHash -NotePropertyValue $ExpectedAccount -Force }
+        if ($boundAccount) { $copy | Add-Member -NotePropertyName ExpectedActiveHash -NotePropertyValue $boundAccount -Force }
         $copy
     }
 }
@@ -382,7 +385,14 @@ function Wait-CcCardPageReady {
     throw 'Timed out waiting for Codex card list page.'
 }
 
-# One recovery attempt, restricted to a confirmed empty pre-switch refresh.
+
+function Test-CcVerifiedFlag($Result,[string]$Key) {
+    # PS 5.1 would cast a nonempty string such as "false" to true.
+    if ($null -eq $Result -or $Result -is [array]) { return $false }
+    $p = $Result.PSObject.Properties[$Key]
+    return ($null -ne $p -and $p.Value -is [bool] -and $p.Value)
+}
+
 function Invoke-CcCandidateLookup {
     param($Active,[scriptblock]$Map,[scriptblock]$Recheck,[int]$DelayMs=1800)
     $first = & $Map $Active
@@ -392,12 +402,12 @@ function Invoke-CcCandidateLookup {
         $first.SwitchInvoked -or $first.RestartInvoked) { return $first }
     if ($DelayMs -gt 0) { Start-Sleep -Milliseconds $DelayMs }
     $now = & $Recheck
-    if ($null -eq $now -or !$now.FreshRefreshVerified -or
+    if (!(Test-CcVerifiedFlag $now 'FreshRefreshVerified') -or
         $now.WindowHwnd -ne $Active.WindowHwnd -or $now.WindowProcessId -ne $Active.WindowProcessId -or
         $now.ActiveAccountSha256Prefix -cne $Active.ActiveAccountSha256Prefix -or
         $now.ActiveCardName -cne $Active.ActiveCardName) { throw 'CANDIDATE_RETRY_IDENTITY_CHANGED' }
     # Preserve the original evidence and its time budget. A changed quota needs a new run.
-    if ($now.FiveHourRemaining -ne $Active.FiveHourRemaining) { throw 'CANDIDATE_RETRY_QUOTA_CHANGED' }
+    if ($now.FiveHourRemaining -isnot [int] -or $now.FiveHourRemaining -ne $Active.FiveHourRemaining) { throw 'CANDIDATE_RETRY_QUOTA_CHANGED' }
     return & $Map $now
 }
 
@@ -809,6 +819,7 @@ function Invoke-AutoSwitchAndRestartCore {
         [Parameter(Mandatory = $true)][scriptblock]$PostSwitchVerifyProvider,
         [Parameter(Mandatory = $true)][scriptblock]$CodexRestartProvider,
         [AllowNull()][scriptblock]$PreRestartTaskProvider = $null,
+        [AllowNull()][scriptblock]$ContinuationCheckProvider = $null,
         [AllowNull()][scriptblock]$TaskContinuationProvider = $null
     )
 
@@ -841,13 +852,16 @@ function Invoke-AutoSwitchAndRestartCore {
         return New-PipelineResult -Status 'FAILED' -ReasonCode $reason -Detail 'Active quota could not be verified. No switch attempted.'
     }
 
-    if ($null -eq $activeCheck -or (-not [bool]$activeCheck.FreshRefreshVerified)) {
+    if (!(Test-CcVerifiedFlag $activeCheck 'FreshRefreshVerified')) {
         return New-PipelineResult -Status 'FAILED' -ReasonCode 'ACTIVE_QUOTA_NOT_FRESH' `
             -Detail 'Could not verify fresh live five-hour quota refresh (cached values are rejected).'
     }
 
     $quotaAt = ([datetime](& $ClockProvider)).ToUniversalTime()
-    $activePct = [int]$activeCheck.FiveHourRemaining
+    if (!$activeCheck.PSObject.Properties['FiveHourRemaining'] -or $activeCheck.FiveHourRemaining -isnot [int]) {
+        return New-PipelineResult -Status FAILED -ReasonCode ACTIVE_QUOTA_INVALID -Detail 'Expected one integer percentage.'
+    }
+    $activePct = $activeCheck.FiveHourRemaining
     if ($activePct -lt 0 -or $activePct -gt 100) {
         return New-PipelineResult -Status 'FAILED' -ReasonCode 'ACTIVE_QUOTA_OUT_OF_RANGE' `
             -Detail "Active five-hour remaining ($activePct) is out of 0..100 range."
@@ -909,10 +923,14 @@ function Invoke-AutoSwitchAndRestartCore {
             ($activeCheck.WindowHwnd -ne $mapped.WindowHwnd -or $activeCheck.WindowProcessId -ne $mapped.WindowProcessId))) {
         return New-PipelineResult -Status ABORTED -ReasonCode ACTIVE_IDENTITY_CHANGED -Detail 'Active account changed after quota check.'
     }
+    if (!$mapped.PSObject.Properties['CandidateRemaining'] -or $mapped.CandidateRemaining -isnot [int] -or
+        $mapped.CandidateRemaining -lt 0 -or $mapped.CandidateRemaining -gt 100) {
+        return New-PipelineResult -Status ABORTED -ReasonCode TARGET_QUOTA_INVALID -Detail 'Missing or invalid candidate percentage.'
+    }
     if (Test-QuotaTriggersSwitch -RemainingPercent $mapped.CandidateRemaining -ThresholdPercent $QuotaThresholdPercent -Operator $QuotaThresholdOperator) {
         return New-PipelineResult -Status ABORTED -ReasonCode TARGET_QUOTA_LOW -Detail 'Candidate meets the switching threshold.'
     }
-    if (-not [bool]$mapped.ReadyForDirectVisibleSwitch) {
+    if (!(Test-CcVerifiedFlag $mapped 'ReadyForDirectVisibleSwitch')) {
         return New-PipelineResult -Status 'FAILED' -ReasonCode 'TARGET_CARD_NOT_VISIBLE_OR_DISABLED' `
             -Detail 'Mapped target card is offscreen or its switch button is disabled.' `
             -ActiveCardName ([string]$mapped.ActiveCardName) `
@@ -934,6 +952,7 @@ function Invoke-AutoSwitchAndRestartCore {
     if (-not $SkipRestart) {
         try {
             $codexTree = & $CodexTreeProvider
+            if ($null -eq $codexTree -or $codexTree -is [array] -or $codexTree.DesktopRunning -isnot [bool]) { throw 'DESKTOP_IDENTITY_CHANGED' }
             $oldRootPid = [int]$codexTree.RootPid
             $oldTreeCount = @($codexTree.TreePids).Count
             $aumid = [string]$codexTree.Aumid
@@ -989,13 +1008,25 @@ function Invoke-AutoSwitchAndRestartCore {
                 }
                 $preRestartTasks = @($selected | ForEach-Object { Copy-CcTaskPin $_ })
                 if (@($preRestartTasks | ForEach-Object { $_.ThreadId } | Sort-Object -Unique).Count -ne $preRestartTasks.Count) { throw 'DUPLICATE_TASK' }
+                if (!$SkipRestart -and $ContinuationMode -ceq 'ExecResume' -and $preRestartTasks.Count -gt 1) {
+                    return New-PipelineResult -Status BLOCKED -ReasonCode CLI_REQUIRES_ONE_TARGET -Detail 'CLI continuation requires a single target.'
+                }
             } else {
                 $preRestartTasks = @($selected)
             }
+            if (!$SkipRestart) {
+                if ($AutoContinueTasks) {
+                    Assert-CcNoOtherWork $preRestartTasks $allTasks
+                    Assert-CcContinuationReady $ContinuationCheckProvider $preRestartTasks
+                } else {
+                    Assert-CcNoOtherWork @() $allTasks
+                    Assert-CcContinuationReady $ContinuationCheckProvider @()
+                }
+            }
             $preTaskIdsStr = (@($preRestartTasks | ForEach-Object { [string]$_.ThreadId }) -join ',')
         } catch {
-            if ($AutoContinueTasks) {
-                $reason = if ($_.Exception.Message -ceq 'TRIGGER_TARGET_UNPROVEN') { 'TRIGGER_TARGET_UNPROVEN' } else { 'TASK_SCAN_FAILED' }
+            if ($AutoContinueTasks -or !$SkipRestart) {
+                $reason = Get-CcSafeTaskCode $_.Exception.Message 'TASK_SCAN_FAILED'
                 return New-PipelineResult -Status BLOCKED -ReasonCode $reason -Detail 'Task snapshot could not verify the original turn.'
             }
         }
@@ -1078,7 +1109,7 @@ function Invoke-AutoSwitchAndRestartCore {
         }
         $confirmRes = & $ConfirmProvider $proposal
         $confirmedAt = [datetime](& $ClockProvider)
-        if ($null -eq $confirmRes -or (-not [bool]$confirmRes.Approved) -or
+        if (!(Test-CcVerifiedFlag $confirmRes 'Approved') -or
             $confirmedAt -lt $proposedAt -or $confirmedAt -gt $proposal.ExpiresAtUtc) {
             return New-PipelineResult -Status 'ABORTED' -ReasonCode 'CONFIRMATION_REJECTED_OR_EXPIRED' `
                 -Detail 'User did not approve the exact switch/restart proposal within the confirmation window.' `
@@ -1102,7 +1133,8 @@ function Invoke-AutoSwitchAndRestartCore {
     if (!$SkipRestart) {
         try {
             $freshDesktop = & $CodexTreeProvider
-            if ($null -eq $freshDesktop -or $freshDesktop.DesktopRunning -ne $codexTree.DesktopRunning) {
+            if ($null -eq $freshDesktop -or $freshDesktop -is [array] -or $freshDesktop.DesktopRunning -isnot [bool] -or
+                $freshDesktop.DesktopRunning -ne $codexTree.DesktopRunning) {
                 throw 'DESKTOP_IDENTITY_CHANGED'
             }
             if ($codexTree.DesktopRunning) { Assert-CcOriginalDesktop $codexTree $freshDesktop }
@@ -1155,7 +1187,7 @@ function Invoke-AutoSwitchAndRestartCore {
             -CodexAumid $aumid
     }
 
-    if ($null -eq $preVerify -or (-not [bool]$preVerify.StillValid)) {
+    if (!(Test-CcVerifiedFlag $preVerify 'StillValid')) {
         $dt = if ($null -ne $preVerify -and (-not [string]::IsNullOrWhiteSpace([string]$preVerify.Detail))) { [string]$preVerify.Detail } else { 'UI state drifted before switch Invoke.' }
         return New-PipelineResult -Status 'ABORTED' -ReasonCode 'PRE_SWITCH_STATE_DRIFT' -Detail $dt `
             -ActiveCardName ([string]$mapped.ActiveCardName) `
@@ -1171,11 +1203,15 @@ function Invoke-AutoSwitchAndRestartCore {
             -CodexOldTreeCount $oldTreeCount `
             -CodexAumid $aumid
     }
-    if ($AutoContinueTasks -or $usageLimitOverrideActive) {
+    if ($AutoContinueTasks -or $usageLimitOverrideActive -or (!$SkipRestart -and $null -ne $PreRestartTaskProvider)) {
         try {
             $currentTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider $targetKey)
             if ($AutoContinueTasks) {
                 $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation -ExpectedAccount $activeCheck.ActiveAccountSha256Prefix)
+                if (!$SkipRestart) { Assert-CcContinuationReady $ContinuationCheckProvider $preRestartTasks }
+            } elseif (!$SkipRestart) {
+                Assert-CcNoOtherWork @() $currentTasks
+                Assert-CcContinuationReady $ContinuationCheckProvider @()
             }
             if ($targetKey -and ($preRestartTasks.Count -gt 0 -or $usageLimitOverrideActive)) {
                 $checkTime = ([datetime](& $ClockProvider)).ToUniversalTime()
@@ -1186,7 +1222,8 @@ function Invoke-AutoSwitchAndRestartCore {
                     !(Test-CcRecentLimit $matching[0] $activeCheck.ActiveAccountSha256Prefix $checkTime $lastSwitch))) { throw 'TRIGGER_TARGET_CHANGED' }
             }
         } catch {
-            return New-PipelineResult -Status ABORTED -ReasonCode TASK_TARGET_CHANGED -Detail 'Original task changed before switch.'
+            $why = Get-CcSafeTaskCode $_.Exception.Message 'TASK_TARGET_CHANGED'
+            return New-PipelineResult -Status ABORTED -ReasonCode $why -Detail 'Continuation preflight changed before switch.'
         }
     }
     $beforeInvoke = ([datetime](& $ClockProvider)).ToUniversalTime()
@@ -1204,7 +1241,7 @@ function Invoke-AutoSwitchAndRestartCore {
     $switchInvoked = $true
     try {
         $swRes = & $SwitchInvokeProvider $mapped
-        if ($null -eq $swRes -or (-not [bool]$swRes.InvokedOk)) {
+        if (!(Test-CcVerifiedFlag $swRes 'InvokedOk')) {
             $errDetail = if ($null -ne $swRes -and (-not [string]::IsNullOrWhiteSpace([string]$swRes.Detail))) { [string]$swRes.Detail } else { 'Switch invoke returned failure or uncertain status.' }
             Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'LOCKED_UNKNOWN_STATE' -ReasonCode 'LOCKED_SWITCH_UNCERTAIN' `
                 -Detail $errDetail `
@@ -1256,7 +1293,7 @@ function Invoke-AutoSwitchAndRestartCore {
     $postDetail = ''
     try {
         $postRes = & $PostSwitchVerifyProvider $mapped
-        $postVerified = ($null -ne $postRes) -and [bool]$postRes.Verified
+        $postVerified = Test-CcVerifiedFlag $postRes 'Verified'
         $postDetail = if ($null -ne $postRes) { [string]$postRes.Detail } else { 'Empty post-switch verification result.' }
     } catch {
         $postVerified = $false
@@ -1322,13 +1359,20 @@ function Invoke-AutoSwitchAndRestartCore {
     }
 
     # The card has already switched. On drift preserve the latch and do not close the desktop.
-    if ($AutoContinueTasks) {
+    if ($AutoContinueTasks -or $null -ne $PreRestartTaskProvider) {
         try {
             $currentTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider $targetKey)
-            $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation -ExpectedAccount $activeCheck.ActiveAccountSha256Prefix)
+            if ($AutoContinueTasks) {
+                $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation -ExpectedAccount $activeCheck.ActiveAccountSha256Prefix)
+                Assert-CcContinuationReady $ContinuationCheckProvider $preRestartTasks
+            } else {
+                Assert-CcNoOtherWork @() $currentTasks
+                Assert-CcContinuationReady $ContinuationCheckProvider @()
+            }
         } catch {
-            Write-AutoSwitchLatchFile $LatchFilePath 'LOCKED_TASK_SCAN' 'TASK_TARGET_CHANGED'
-            return New-PipelineResult -Status UNKNOWN_LOCKED -ReasonCode TASK_TARGET_CHANGED -Detail 'Switch verified. Original turn changed or unavailable. Restart stopped.' `
+            $why = Get-CcSafeTaskCode $_.Exception.Message 'TASK_TARGET_CHANGED'
+            Write-AutoSwitchLatchFile $LatchFilePath 'LOCKED_TASK_SCAN' $why
+            return New-PipelineResult -Status UNKNOWN_LOCKED -ReasonCode $why -Detail 'Switch verified. Task or writer changed. Restart stopped.' `
                 -SwitchInvoked $true -PostSwitchUiVerified $true -LatchActive $true
         }
     }
@@ -1344,7 +1388,7 @@ function Invoke-AutoSwitchAndRestartCore {
     $earlyCb = if ($AutoContinueTasks -and $null -ne $TaskContinuationProvider -and $preRestartTasks.Count -gt 0 -and $ContinuationMode -ceq 'ExecResume') { $TaskContinuationProvider } else { $null }
     $restartRes = $null
     try {
-        $restartRes = & $CodexRestartProvider $codexTree $preRestartTasks $earlyCb
+        $restartRes = & $CodexRestartProvider $codexTree $preRestartTasks $earlyCb $skipContinuation
     } catch {
         $rErr = $_.Exception.Message
         Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'LOCKED_RESTART_UNCERTAIN' -ReasonCode 'LOCKED_RESTART_FAILED' `
@@ -1369,9 +1413,15 @@ function Invoke-AutoSwitchAndRestartCore {
             -SwitchInvoked $true -PostSwitchUiVerified $true -RestartInvoked $true -RestartVerified $false -LatchActive $true
     }
 
-    if ($null -eq $restartRes -or (-not [bool]$restartRes.RestartVerified) -or [int]$restartRes.NewRootPid -le 0 -or [int]$restartRes.NewRootPid -eq $oldRootPid) {
-        $rCode = if ($null -ne $restartRes -and (-not [string]::IsNullOrWhiteSpace([string]$restartRes.ReasonCode))) { [string]$restartRes.ReasonCode } else { 'LOCKED_RESTART_FAILED' }
-        $rDet  = if ($null -ne $restartRes -and (-not [string]::IsNullOrWhiteSpace([string]$restartRes.Detail))) { [string]$restartRes.Detail } else { 'Codex desktop restart could not be verified.' }
+    if (!(Test-CcVerifiedFlag $restartRes 'RestartVerified') -or !$restartRes.PSObject.Properties['NewRootPid'] -or
+        $restartRes.NewRootPid -isnot [int] -or $restartRes.NewRootPid -le 0 -or $restartRes.NewRootPid -eq $oldRootPid) {
+        $rCode = 'LOCKED_RESTART_FAILED'
+        $rDet  = 'Codex desktop restart could not be verified.'
+        if ($null -ne $restartRes -and $restartRes -isnot [array] -and $restartRes.PSObject.Properties['ReasonCode'] -and
+            [string]$restartRes.ReasonCode -cmatch '^LOCKED_[A-Z0-9_]{1,64}\z') {
+            $rCode = [string]$restartRes.ReasonCode
+            if ($restartRes.PSObject.Properties['Detail'] -and $restartRes.Detail) { $rDet = [string]$restartRes.Detail }
+        }
         Write-AutoSwitchLatchFile -Path $LatchFilePath -Status 'LOCKED_RESTART_UNCERTAIN' -ReasonCode $rCode `
             -Detail $rDet `
             -ActiveCardName ([string]$mapped.ActiveCardName) `
@@ -1436,7 +1486,7 @@ function Invoke-AutoSwitchAndRestartCore {
             }
         }
 
-        $contOk = ($null -ne $contRes) -and [bool]$contRes.SessionContinuationVerified
+        $contOk = Test-CcVerifiedFlag $contRes 'SessionContinuationVerified'
         $contStatus = if ($null -ne $contRes) { [string]$contRes.Status } else { 'CONTINUATION_UNVERIFIED' }
         $contCode   = if ($null -ne $contRes) { [string]$contRes.ReasonCode } else { 'CONTINUATION_UNVERIFIED' }
         $contDetail = if ($null -ne $contRes) { [string]$contRes.Detail } else { 'No continuation result returned.' }
@@ -1521,7 +1571,7 @@ $continuationScriptPath = Join-Path $PSScriptRoot 'cc-codex-task-continuation.ps
 $taskLib = New-Module -ArgumentList $continuationScriptPath -ScriptBlock {
     param($source)
     . $source -LoadFunctionsOnly
-    Export-ModuleMember -Function Test-CcTurnProgress,Test-CcExecContext,Find-InterruptedCodexDesktopTasks,Invoke-CodexTaskContinuationCore,Invoke-LiveCodexResumeExecutor,Get-CodexRolloutLifecycleState,Get-CcDesktopInputSample,Show-CodexCliDialogWindow
+    Export-ModuleMember -Function Test-CcTurnProgress,Test-CcExecContext,Test-CcSameExecContext,Find-InterruptedCodexDesktopTasks,Invoke-CodexTaskContinuationCore,Invoke-LiveCodexResumeExecutor,Get-CodexRolloutLifecycleState,Get-CcDesktopInputSample,Test-CcConflictingCliResumeProcess,Test-CcLiveCliConflict,Test-CcCliRelease,Get-CcTurnReceiptPath,Get-OpenAICodexCliExecutable
 }
 Import-Module $taskLib -Scope Local -DisableNameChecking
 if ($LoadFunctionsOnly) { return }
@@ -2009,7 +2059,7 @@ try {
     }
 
     $codexRestartProvider = {
-        param($initialTree, $preTasksForEarlyResume, $earlyResumeCallback)
+        param($initialTree, $preTasksForEarlyResume, $earlyResumeCallback, [bool]$skipAtClose=$false)
         # Re-resolve fresh process tree right before stopping (wait briefly for transient external children)
         $pkgInfo = Get-OpenAICodexPackageInfo
         $readLiveTree = {
@@ -2054,6 +2104,15 @@ try {
                         -AllowAuxRuntimeChild:($tp -ne $rootPid)
                     if (!$verified -or $proc.Id -ne $tp) { throw 'DESKTOP_MEMBER_IDENTITY_CHANGED' }
                 }
+            }
+            # Pinning can take time. Do not close Desktop around newly opened work.
+            $atClose = @(Read-CcTaskSnapshot $preRestartTaskProvider)
+            if ($AutoContinueTasks) {
+                $preTasksForEarlyResume = @(Confirm-CcTaskPins -Pins $preTasksForEarlyResume -Current $atClose -SkipContinuation $skipAtClose)
+                Assert-CcContinuationReady $continuationCheckProvider $preTasksForEarlyResume
+            } else {
+                Assert-CcNoOtherWork @() $atClose
+                Assert-CcContinuationReady $continuationCheckProvider @()
             }
             $rootProc = $pinned[$rootPid]
             if (!$rootProc -or $rootProc.HasExited -or $rootProc.Path -ine $liveTree.ExpectedExe) { throw 'DESKTOP_IDENTITY_CHANGED' }
@@ -2101,31 +2160,27 @@ try {
         if ($survivors.Count) { throw 'DESKTOP_INSTANCE_OR_CHILD_REMAINS' }
         $earlyContRes = $null
         if ($null -ne $earlyResumeCallback -and @($preTasksForEarlyResume).Count -gt 0) {
+            $writer = @{Pending=$false}
             if (Test-CcConflictingCliResumeProcess -Processes $remaining -TargetTasks $preTasksForEarlyResume) {
-                $earlyContRes = [pscustomobject]@{
-                    Status                      = 'CONTINUATION_UNVERIFIED'
-                    ReasonCode                  = 'CLI_DIALOG_CONFLICT_ACTIVE'
-                    Detail                      = 'Another codex resume process is already active for this thread or via exec resume; skipped duplicate CLI launch.'
-                    DetectedCount               = @($preTasksForEarlyResume).Count
-                    ResumedCount                = 0
-                    SessionContinuationVerified = $false
-                    TaskReports                 = @()
-                }
+                $writer.Pending=$true
             } else {
                 try {
-                    $earlyContRes = & $earlyResumeCallback $preTasksForEarlyResume ([datetime]::UtcNow)
+                    $earlyContRes = & $earlyResumeCallback $preTasksForEarlyResume ([datetime]::UtcNow) $null $writer
                 } catch {
-                    $earlyContRes = [pscustomobject]@{
-                        Status                      = 'CONTINUATION_UNVERIFIED'
-                        ReasonCode                  = 'CONTINUATION_EXEC_FAILED'
-                        Detail                      = "Interactive CLI continuation threw: $($_.Exception.Message)"
-                        DetectedCount               = @($preTasksForEarlyResume).Count
-                        ResumedCount                = 0
-                        SessionContinuationVerified = $false
-                        TaskReports                 = @()
-                    }
+                    $earlyContRes = [pscustomobject]@{Status='CONTINUATION_UNVERIFIED';ReasonCode='CONTINUATION_EXEC_FAILED'
+                        Detail='CLI continuation failed.'; ResumedCount=0; SessionContinuationVerified=$false; TaskReports=@()}
                 }
             }
+            # Completion data never authorizes a relaunch by itself. A timed-out
+            # or unobservable child must not compete with a new Desktop writer.
+            if (!(Test-CcCliRelease $writer { Test-CcLiveCliConflict $preTasksForEarlyResume })) {
+                return [pscustomobject]@{RestartVerified=$false;NewRootPid=0;ReasonCode='LOCKED_CLI_WRITER_UNRELEASED'
+                    Detail='Cannot verify exclusive release. Desktop relaunch withheld. Inspect active writers before recovery.'
+                    EarlyContinuationResult=$earlyContRes}
+            }
+        } elseif (Test-CcLiveCliConflict @($preTasksForEarlyResume)) {
+            return [pscustomobject]@{RestartVerified=$false;NewRootPid=0;ReasonCode='LOCKED_CLI_WRITER_UNRELEASED'
+                Detail='Conflicting CLI detected after close. Desktop relaunch withheld.'}
         }
 
         # Step 10C: Relaunch OpenAI.Codex Desktop cleanly
@@ -2191,18 +2246,6 @@ try {
                 CursorPid=$launchInput.CursorPid; ThreadId=$firstTid; RequestedUtc=$launchTime }
             if ($newTree.CreatedUtc -lt $launchTime.AddMilliseconds(-1)) { $launch.InputTick = -1L }
         }
-        if ($ContinuationMode -ceq 'ExecResume' -and $null -ne $earlyContRes -and $earlyContRes.SessionContinuationVerified -and @($preTasksForEarlyResume).Count -ge 1) {
-            $firstRep = if ($earlyContRes.PSObject.Properties['TaskReports'] -and @($earlyContRes.TaskReports).Count -ge 1) { @($earlyContRes.TaskReports)[0] } else { $null }
-            $cliPrefix = if ($null -ne $firstRep -and $firstRep.PSObject.Properties['CliWindowTitle'] -and (-not [string]::IsNullOrWhiteSpace([string]$firstRep.CliWindowTitle))) {
-                [string]$firstRep.CliWindowTitle
-            } else {
-                'Codex CLI - ' + ([string](@($preTasksForEarlyResume)[0].ThreadId)).Substring(0, 8)
-            }
-            $cliPid = if ($null -ne $firstRep -and $firstRep.PSObject.Properties['CliProcessId'] -and [int]$firstRep.CliProcessId -gt 0) {
-                [int]$firstRep.CliProcessId
-            } else { 0 }
-            try { [void](Show-CodexCliDialogWindow -TitlePrefix $cliPrefix -ProcessId $cliPid) } catch {}
-        }
         return [pscustomobject]@{ RestartVerified=$true; NewRootPid=$newRootPid; ReasonCode='OK'; Detail='Desktop restart verified.'
             EarlyContinuationResult=$earlyContRes; DesktopLaunch=$launch }
     }
@@ -2215,12 +2258,22 @@ try {
             -LookbackMinutes $TaskLookbackMinutes `
             -IncludeAbortedTasks:$IncludeAbortedTasks
         if ($scan.Status -cne 'OK') { throw 'INCOMPLETE_TASK_SCAN' }
-        if ($AutoContinueTasks -and $ContinuationMode -ceq 'ExecResume') {
-            foreach ($taskCandidate in $scan.UnfinishedTasks) {
-                if (!(Test-CcExecContext $taskCandidate)) { throw 'UNVERIFIED_CONTEXT' }
-            }
-        }
         return $scan
+    }
+
+    $continuationCheckProvider = {
+        param([object[]]$targets)
+        if (Test-CcLiveCliConflict $targets) { return 'CLI_WRITER_CONFLICT' }
+        if (!$targets.Count) { return 'OK' }
+        foreach ($target in $targets) {
+            $path = Get-CcTurnReceiptPath (Join-Path $PSScriptRoot '.cc-turn-receipts') $target
+            if (Test-Path -LiteralPath $path -ErrorAction Stop) { return 'CONTINUATION_ALREADY_RESERVED' }
+            if ($ContinuationMode -ceq 'ExecResume' -and !(Test-CcExecContext $target)) { return 'UNVERIFIED_CONTEXT' }
+        }
+        if ($ContinuationMode -ceq 'ExecResume') {
+            try { [void](Get-OpenAICodexCliExecutable) } catch { return 'CLI_UNAVAILABLE' }
+        }
+        return 'OK'
     }
 
     $liveExecFn = Get-Command Invoke-LiveCodexResumeExecutor -CommandType Function
@@ -2229,7 +2282,8 @@ try {
     $restoreFlg  = [bool]$RestoreWindowIfMinimized
 
     $taskContinuationProvider = {
-        param($tasks, $restartDoneUtc, $launchContext = $null)
+        param($tasks, $restartDoneUtc, $launchContext = $null, [hashtable]$writerState = $null)
+        $writerCopy = $writerState
         $launchCopy = $launchContext
         $rdUtc   = $restartDoneUtc
         $fnExec  = $liveExecFn
@@ -2247,7 +2301,7 @@ try {
             -RolloutStateProvider ({ param($p) & $fnState -FilePath $p }.GetNewClosure()) `
             -ResumeExecutor ({
                 param($t, $m, $pr)
-                & $fnExec -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $rdUtc -WaitForCompletion:$wtFlg -RestoreWindowIfMinimized:$rsFlg -DesktopLaunch $launchCopy
+                & $fnExec -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $rdUtc -WaitForCompletion:$wtFlg -RestoreWindowIfMinimized:$rsFlg -DesktopLaunch $launchCopy -HeadlessExecOnly -WriterState $writerCopy
             }.GetNewClosure())
     }
 
@@ -2279,6 +2333,7 @@ try {
         -PostSwitchVerifyProvider $postSwitchVerifyProvider `
         -CodexRestartProvider $codexRestartProvider `
         -PreRestartTaskProvider $preRestartTaskProvider `
+        -ContinuationCheckProvider $continuationCheckProvider `
         -TaskContinuationProvider $taskContinuationProvider
 
     $finalResult

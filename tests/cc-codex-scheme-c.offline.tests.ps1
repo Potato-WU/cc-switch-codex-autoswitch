@@ -426,6 +426,37 @@ try {
     Assert-True $stoppedOk '4C: watcher exited cleanly on stop signal'
     Assert-True ($wProc.WaitForExit(2000) -and $wProc.ExitCode -eq 0) '4C: watcher process actually exited successfully'
 
+    # Group 5: Control Center blocking codex resume CLI detection & safe PID-verified stop
+    $nowCli = [datetime]::UtcNow
+    $synthCliProcs = @(
+        [pscustomobject]@{ ProcessId = 1001; Name = 'codex.exe'; SessionId = 1; CreationDate = $nowCli; ExecutablePath = 'C:\Program Files\WindowsApps\OpenAI.Codex\app\resources\codex.exe'; CommandLine = 'codex.exe -a never -s read-only resume --no-daemon 11111111-1111-4111-8111-111111111111 prompt' },
+        [pscustomobject]@{ ProcessId = 1002; Name = 'codex.exe'; SessionId = 1; CreationDate = $nowCli; ExecutablePath = 'C:\Program Files\WindowsApps\OpenAI.Codex\app\resources\codex.exe'; CommandLine = 'codex.exe -a never -s read-only exec resume --skip-git-repo-check 22222222-2222-4222-8222-222222222222 -' },
+        [pscustomobject]@{ ProcessId = 1003; Name = 'codex.exe'; SessionId = 1; CreationDate = $nowCli; ExecutablePath = 'C:\Program Files\WindowsApps\OpenAI.Codex\app\resources\codex.exe'; CommandLine = 'codex.exe app-server --listen stdio://' },
+        [pscustomobject]@{ ProcessId = 1004; Name = 'codex.exe'; SessionId = 1; CreationDate = $nowCli; ExecutablePath = 'C:\Users\fake\.codex\packages\app-server-daemon\releases\0.180.0\bin\codex.exe'; CommandLine = 'codex.exe resume 33333333-3333-4333-8333-333333333333' },
+        [pscustomobject]@{ ProcessId = 1005; Name = 'ChatGPT.exe'; SessionId = 1; CreationDate = $nowCli; ExecutablePath = 'C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe'; CommandLine = 'ChatGPT.exe resume' },
+        [pscustomobject]@{ ProcessId = 1006; Name = 'Code.exe'; SessionId = 1; CreationDate = $nowCli; ExecutablePath = 'C:\VSCode\Code.exe'; CommandLine = 'Code.exe resume' },
+        [pscustomobject]@{ ProcessId = 1007; Name = 'codex.exe'; SessionId = 1; CreationDate = $nowCli; ExecutablePath = 'C:\Program Files\WindowsApps\OpenAI.Codex\app\resources\codex.exe'; CommandLine = '' },
+        [pscustomobject]@{ ProcessId = 1008; Name = 'codex.exe'; SessionId = 2; CreationDate = $nowCli; ExecutablePath = 'C:\Program Files\WindowsApps\OpenAI.Codex\app\resources\codex.exe'; CommandLine = 'codex.exe resume 44444444-4444-4444-8444-444444444444' },
+        [pscustomobject]@{ ProcessId = 1009; Name = 'codex.exe'; SessionId = 1; CreationDate = $nowCli; ExecutablePath = 'C:\Program Files\WindowsApps\OpenAI.Codex\app\resources\codex.exe'; CommandLine = 'codex.exe resume 55555555-5555-4555-8555-555555555555' }
+    )
+    $foundCli = @(Get-CcBlockingCodexCliProcesses -Processes $synthCliProcs -CurrentPid 1009 -CurrentSessionId 1)
+    Assert-Equal $foundCli.Count 2 '5A: selects only current-session codex resume CLI processes (excludes daemon/app-server/self/other-session/empty)'
+    Assert-Equal $foundCli[0].ProcessId 1001 '5A: selects interactive resume PID 1001'
+    Assert-Equal $foundCli[0].Mode 'INTERACTIVE_RESUME' '5A: labels interactive resume mode'
+    Assert-Equal $foundCli[1].ProcessId 1002 '5A: selects exec resume PID 1002'
+    Assert-Equal $foundCli[1].Mode 'EXEC_RESUME' '5A: labels exec resume mode'
+
+    $stopLog = [Collections.Generic.List[int]]::new()
+    $stopRes = Stop-CcBlockingCodexCliProcesses -Processes $synthCliProcs -CurrentPid 1009 -CurrentSessionId 1 -StopProcessAction ({ param($t) $stopLog.Add([int]$t.ProcessId) }.GetNewClosure())
+    Assert-Equal $stopRes.FoundCount 2 '5B: Stop reports FoundCount=2'
+    Assert-Equal (($stopRes.StoppedPids) -join ',') '1001,1002' '5B: Stop stops only verified CLI PIDs'
+    Assert-Equal $stopRes.FailedPids.Count 0 '5B: Stop reports zero failures on success'
+    Assert-Equal $stopRes.SkippedCount 0 '5B: Stop reports zero skipped'
+
+    $stopErr = Stop-CcBlockingCodexCliProcesses -Processes $synthCliProcs -CurrentPid 1009 -CurrentSessionId 1 -StopProcessAction ({ param($t) if ($t.ProcessId -eq 1002) { throw 'ACCESS_DENIED' } }.GetNewClosure())
+    Assert-Equal (($stopErr.StoppedPids) -join ',') '1001' '5C: Stop records succeeded PID when sibling fails'
+    Assert-Equal (($stopErr.FailedPids) -join ',') '1002' '5C: Stop records failed PID when StopProcessAction throws'
+
     Write-Output "ALL $($script:PassedAssertions) SCHEME-C CONFIG + REAL-TIME WATCHER + CONTROL CENTER ASSERTIONS PASSED (ISOLATED TEST ONLY; NO REAL CC SWITCH OR PROD SCHEDULE TOUCHED)."
     exit 0
 } finally {
