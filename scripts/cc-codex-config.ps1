@@ -13,7 +13,7 @@ function Get-DefaultCcAutoSwitchConfig {
         QuotaThresholdOperator   = 'LessThanOrEqual'
         TriggerOnUsageLimitError = $true
         ContinuationMode         = 'DesktopUiResume'
-        AllowMultipleTasks       = $true
+        AllowMultipleTasks       = $false
         MaxTasksToResume         = 3
         IncludeAbortedTasks      = $false
         RestoreWindowIfMinimized = $true
@@ -112,6 +112,9 @@ function Test-AndNormalizeCcAutoSwitchConfig {
     $maxLog = Parse-StrictIntInRange -RawValue ([string]$rawMaxLog) -MinValue 65536 -MaxValue 1048576 -FieldName 'MaxLogBytes'
 
     $rawMaxTasks = Get-CfgProp $RawConfig 'MaxTasksToResume' $def.MaxTasksToResume
+    if ((Read-CcBoolean 'AllowMultipleTasks' $false) -and $names -cnotcontains 'MaxTasksToResume') {
+        throw 'VALIDATION_ERROR:Multiple tasks require an explicit maximum.'
+    }
     $maxTasks = Parse-StrictIntInRange -RawValue ([string]$rawMaxTasks) -MinValue 1 -MaxValue 5 -FieldName 'MaxTasksToResume'
 
     return [pscustomobject]@{
@@ -232,6 +235,44 @@ function Write-CcAtomicText([string]$Path,[string]$Text) {
     } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
 
+# One recovery slot for the latest child we launched. No prompts, paths, or raw thread IDs.
+# This is an additional ownership check, never a substitute for the live process handle.
+function Get-CcCliOwnerKey([int]$Id,[long]$Ticks,[int]$Session,[string]$Mode,[string]$Thread) {
+    if ($Id -le 0 -or $Ticks -le 0 -or $Session -lt 0 -or
+        $Mode -cnotin @('EXEC_RESUME','INTERACTIVE_RESUME') -or
+        $Thread -notmatch '^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\z' -or [guid]$Thread -eq [guid]::Empty) {
+        throw 'INVALID_CLI_IDENTITY'
+    }
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {
+        $data="$Id|$Ticks|$Session|$Mode|" + $Thread.ToLowerInvariant()
+        return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($data))).Replace('-','')
+    } finally { $sha.Dispose() }
+}
+
+function Save-CcCliOwner($Process,[string]$Thread,[string]$Mode,[string]$Path) {
+    # Failure to record a child disables manual recovery for it, never retries launch.
+    try {
+        if ($Process.HasExited -or $Process.ProcessName -ine 'codex') { return }
+        $id=[int]$Process.Id
+        $created=$Process.StartTime.ToUniversalTime().Ticks
+        $session=[int]$Process.SessionId
+        $key=Get-CcCliOwnerKey $id $created $session $Mode $Thread
+        Write-CcAtomicText $Path ("$id|$created|$session|$Mode|$key")
+    } catch { return }
+}
+
+function Read-CcCliOwner([string]$Path) {
+    if (![IO.File]::Exists($Path)) { return $null }
+    $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Length -gt 160 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'INVALID_CLI_MARKER' }
+    $s=[IO.File]::ReadAllText($Path)
+    if ($s -cnotmatch '^([1-9][0-9]{0,9})\|([1-9][0-9]{0,18})\|([0-9]{1,10})\|(EXEC_RESUME|INTERACTIVE_RESUME)\|([A-F0-9]{64})\z') {
+        throw 'INVALID_CLI_MARKER'
+    }
+    return [pscustomobject]@{ProcessId=[int]$Matches[1]; Ticks=[long]$Matches[2]; SessionId=[int]$Matches[3]; Mode=$Matches[4]; Key=$Matches[5]}
+}
+
 function Get-CcMutexName([string]$Purpose) {
     return 'Global\CcSwitch_C_' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value + '_' + $Purpose
 }
@@ -269,9 +310,27 @@ function Clear-CcInactiveLatch([string]$Path) {
     } finally { $m.ReleaseMutex(); $m.Dispose() }
 }
 
+function Get-CcAutoContinuationArguments($Config) {
+    if ($Config.ContinuationMode -ceq 'DetectOnly') { return }
+    if ($Config.ContinuationMode -cnotin @('DesktopUiResume','ExecResume')) { throw 'INVALID_CONTINUATION_MODE' }
+    '-AutoContinueTasks'
+    '-ContinuationMode'
+    [string]$Config.ContinuationMode
+    if ($Config.ContinuationMode -ceq 'DesktopUiResume' -and $Config.AllowMultipleTasks -is [bool] -and $Config.AllowMultipleTasks) {
+        $max=Parse-StrictIntInRange ([string]$Config.MaxTasksToResume) 1 5 'MaxTasksToResume'
+        '-AllowMultipleTasks'
+        '-MaxTasksToResume'
+        [string]$max
+    } else {
+        '-MultiTaskPolicy'
+        'Block'
+    }
+}
+
 function Get-CcPipelineSummary($Lines) {
     $safe = foreach ($s in @($Lines)) {
-        if ([string]$s -cmatch '^\s*(Status|ReasonCode|ContinuationStatus)\s*:\s*([A-Z0-9_]{1,90})\s*$') {
+        if ([string]$s -cmatch '^\s*(Status|ReasonCode|ContinuationStatus)\s*:\s*([A-Z0-9_]{1,90})\s*$' -or
+            [string]$s -cmatch '^\s*(DetectedUnfinishedTaskCount|ResumedTaskCount|ExternalTaskCount|SkippedTaskCount|UnverifiedTaskCount)\s*:\s*([0-9]{1,6})\s*$') {
             $Matches[1] + '=' + $Matches[2]
         }
     }

@@ -68,9 +68,9 @@ cc-switch-codex-autoswitch/
 │   ├── cc-candidate-refresh-windowfix.readonly.ps1 # 授权中心 ChatGPT 分组候选刷新与排序（只读）
 │   └── cc-codex-card-switch-windowfix.probe.ps1    # 身份绑定单次 Invoke 切卡探针
 └── tests/
-    ├── cc-codex-scheme-c.offline.tests.ps1              # 115 项断言（含事件源键契约、FSW、并发轮转、失败升级、「强停 CLI 解锁」与多任务配置向后兼容）
-    ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 551 项断言（含 DesktopUiResume 多任务全部纳入与上限门闸、只读自动 CLI 退出门闸、第二来源路径恢复与细分页面错误码）
-    ├── cc-codex-task-continuation.offline.tests.ps1     # 681 项断言（含窗内多任务深链导航校验与独立每轮回执、只读可退出自动 CLI 与独立 `-InteractiveCli --no-daemon`、64 MiB 尾扫）
+    ├── cc-codex-scheme-c.offline.tests.ps1              # 211 项断言（事件源键契约、FSW 128 队列退避与 15s 心跳、并发轮转、失败升级、「停止托管 CLI」身份核验与多任务向后兼容）
+    ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 579 项断言（额度门闸、多任务独立事件/账号/120s限额资格与上限、只读 CLI 退出门闸、第二来源路径恢复与细分页面错误码）
+    ├── cc-codex-task-continuation.offline.tests.ps1     # 828 项断言（真机侧栏双行精确镜像与滚动边界、无 UUID 客户端标题+选区双位移多任务导航、跨任务输入守卫、64 MiB 尾扫与分类计数）
     ├── cc-codex-candidate-card-map.readonly.offline.tests.ps1 # 152 项断言（含窗口身份复核、0-100 阈值筛选与空池单次重试）
     └── cc-codex-card-switch-windowfix.probe.offline.tests.ps1 # 73 项断言（含 HWND/PID 恢复校验与 Codex 卡页守卫）
 ```
@@ -105,7 +105,7 @@ cd cc-switch-codex-autoswitch
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
 ```
 
-预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**1,572 项断言**）。
+预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**1,843 项断言**）。
 
 ### 3. 初始化配置并创建桌面快捷方式
 
@@ -150,6 +150,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-
 | `QuotaThresholdOperator` | `LessThanOrEqual` | `LessThanOrEqual` / `LessThan` | 触发条件：`<=`（含阈值）或 `<`（严格小于） |
 | `TriggerOnUsageLimitError` | `true` | `true` / `false` | 遇到 `usage_limit_exceeded` 时是否触发实时复核切号 |
 | `ContinuationMode` | `DesktopUiResume` | `DesktopUiResume` / `ExecResume` / `DetectOnly` | 重启后的任务续接方式 |
+| `AllowMultipleTasks` | `false` | `true` / `false` | 是否允许在 `DesktopUiResume` 模式下同时顺序接续多个同账号未完成任务 |
+| `MaxTasksToResume` | `3` | `1` – `5` | 启用多任务接续时单次最多接续的任务上限（开启时配置必须显式包含该键） |
 | `IncludeAbortedTasks` | `false` | `true` / `false` | 是否同时接续可恢复的异常中断任务（主动取消始终排除） |
 | `RestoreWindowIfMinimized` | `true` | `true` / `false` | CC Switch 窗口最小化或隐藏至系统托盘时是否自动恢复（`SW_SHOW` + `SW_RESTORE`） |
 | `TaskLookbackMinutes` | `60` | `5` – `1440` | 扫描近期未完成会话的时间窗口（分钟） |
@@ -189,7 +191,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-
 
 - **零凭据接触**：全仓库脚本从不读取 `auth.json`、令牌或密钥；日志自动将邮箱格式脱敏为 `[REDACTED_ACCOUNT]`。
 - **绝不按进程名盲杀**：重启桌面端前会预固定句柄并逐成员校验 `InstallLocation`/`OpenAI.CodexPrimaryRuntime`（辅运行时）、`System32\conhost.exe`（仅被动等待自动回收，不主动 `Kill`）、`SessionId` 与精确 CIM 创建时间戳（微秒/毫秒截断比对，无 `±2s` 模糊窗口）；若 CIM 路径临时缺失则启用第二来源核验（`Resolve-CcMissingMemberPath`）与最多 5 次整树重采样；通过父子创建时间校验（`Test-CcPredatesParent`）防止 PID 复用误判，并在切卡前执行二次进程树复查；VS Code、Skydive、Windows 沙箱服务、Chrome 原生宿主严格隔离保护。
-- **双层无锁续接、最多一次提交与可选严格输入戳**：`TriggerEventKey` 绑定触发源线程与轮次（允许运行中同轮次自然演进到 `FAILED_USAGE_LIMIT`）；桌面接续优先验证 UIA 祖先链 UUID（冲突必拒），当当前 Desktop 未暴露 UUID 时回退为**本轮深链启动 + 工具栏标题匹配 + `session_index.jsonl` 同名/截断碰撞唯一性校验**。离屏唯一目标仅执行一次 `ScrollIntoView`，可见选中行旁允许经实时索引唯一校验的不可见未选中隐藏 DOM 镜像（主动滚动仍要求双节点 UUID）；仅对明确“尚未写入”的瞬态 UI 未就绪重试（最多 5 轮），一旦可能已提交则只观察回执；拒绝覆盖任何已有草稿（含与提示词相同的文本）。实时路径默认依赖上述直接 UIA/深链/侧栏/草稿/rollout 校验，避免正常使用键鼠或重启聚焦时被全局 `GetLastInputInfo()` 误拦截；需要无人值守严格输入戳时可显式传入 `-StrictInputGuard`。
+- **双层无锁续接、多任务安全核验与严格输入保护**：`TriggerEventKey` 绑定触发源线程与轮次；桌面接续优先验证 UIA 祖先链 UUID（冲突必拒），当当前 Desktop 未暴露 UUID 时回退为**本轮深链启动 + 工具栏标题匹配 + `session_index.jsonl` 同名/截断碰撞唯一性校验**。对于真实客户端侧栏在可见选中行旁渲染的屏外未选中镜像 DOM 节点，仅在实时索引全局唯一且两行完整无截断匹配时放行（`-ForReveal` 滚动揭示阶段仍严格拦截未绑定镜像）；仅对明确“尚未写入”的瞬态 UI 未就绪重试（最多 5 轮），一旦可能已提交则只观察回执，拒绝覆盖任何已有草稿。开启 `AllowMultipleTasks` 时，附加任务仅允许同账号、上次切换后 120 秒内已证明开始与结束轮次的限额失败事件，并在批内共享进程作用域输入保护与窗口身份；无 UUID 客户端窗内后续任务还须同时通过工具栏标题切换与侧栏 `SelectionKey` 位移双重证明；自动结果严格区分自动成功、外部恢复、跳过与未验证。控制中心提供「停止托管 CLI」按钮，仅凭本套脚本签发的 `cc-codex-cli.owner` 签名与精度创建时间戳匹配后安全结束托管子进程。
 - **Fail-Closed 持久锁存与细分错误码**：任何窗口歧义、快照漂移、切卡失败/结果未知、重启异常均会落盘锁存并立即停止，绝不自动重试；仅限人工核实后解除。页面识别失败细分报告 `CODEX_EDIT_DIALOG_OPEN`、`CODEX_PAGE_TIMEOUT`、`CODEX_PAGE_AMBIGUOUS`、`CODEX_PAGE_CHANGED` 与 `CODEX_PAGE_UNPROVEN`。
 - **最小化/托盘隐藏自动恢复与阈值联动筛选**：启用 `RestoreWindowIfMinimized`（默认开启）时，主控、候选刷新、卡片映射和切卡探针均会在唯一 `cc-switch` 进程与唯一 `Tauri Window` / `CC Switch` 句柄前提下自动执行 `SW_SHOW` + `SW_RESTORE`，持续核对原 HWND/PID 并轮询等待 WebView2 就绪；切卡前复核使用无导航就绪检查，切换后重启前增加外部子进程短等待；候选刷新返回 `0–100` 有效读数并按总控阈值动态筛选，已有低值读数不再误触发空池重刷。
 - **旧版管理员计划任务迁移（常见问题）**：若本机此前曾以管理员权限注册过同名计划任务 `CC Switch 五小时额度检查`，在控制中心点击「启用 / 更新定时」时会触发防误改保护并提示：

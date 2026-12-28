@@ -142,8 +142,43 @@ function Assert-CcContinuationReady([scriptblock]$Check,[object[]]$Targets) {
 function Get-CcSafeTaskCode([string]$Failure,[string]$Fallback) {
     if ($Failure -cin @('OTHER_ACTIVE_TASK','CLI_WRITER_CONFLICT','CONTINUATION_ALREADY_RESERVED',
         'UNVERIFIED_CONTEXT','CLI_UNAVAILABLE','CONTINUATION_PREFLIGHT_FAILED','TRIGGER_TARGET_UNPROVEN',
-        'TASK_CONTEXT_CHANGED')) { return $Failure }
+        'TOO_MANY_UNFINISHED_TASKS','BATCH_TARGET_UNPROVEN','TASK_CONTEXT_CHANGED')) { return $Failure }
     return $Fallback
+}
+# Extra batch members must have independently failed on this account and turn.
+# A live task is never an incidental member of another task's batch.
+function Test-CcAdditionalTask($Task,[string]$Account,[datetime]$Now,[datetime]$LastSwitch) {
+    if (!(Test-CcRecentLimit $Task $Account $Now $LastSwitch)) { return $false }
+    foreach ($name in @('LastStartedTurnId','LastStartedTsUtc','LastEventTurnId','Originator','RolloutPath')) {
+        if (!$Task.PSObject.Properties[$name] -or !$Task.$name) { return $false }
+    }
+    return ($Task.Originator -ceq 'Codex Desktop' -and
+        $Task.LastStartedTurnId -ceq $Task.UnfinishedTurnId -and $Task.LastEventTurnId -ceq $Task.UnfinishedTurnId -and
+        $Task.LastStartedTsUtc -is [datetime] -and $Task.LastStartedTsUtc -le $Task.LastEventTimestampUtc)
+}
+
+function Select-CcDesktopBatch {
+    param([object[]]$All,[AllowNull()]$Primary,[string]$Account,[datetime]$Now,[datetime]$LastSwitch,[int]$Max)
+    if ($Max -lt 1 -or $Max -gt 5 -or $All.Count -gt $Max) { throw 'TOO_MANY_UNFINISHED_TASKS' }
+    $batch=[Collections.Generic.List[object]]::new()
+    if ($Primary) { $batch.Add($Primary) }
+    foreach ($t in $All) {
+        if ($Primary -and [object]::ReferenceEquals($Primary,$t)) { continue }
+        if ($t.State -ceq 'IN_PROGRESS') { throw 'OTHER_ACTIVE_TASK' }
+        if (Test-CcAdditionalTask $t $Account $Now $LastSwitch) { $batch.Add($t) }
+    }
+    if (!$batch.Count -and $All.Count) { throw 'BATCH_TARGET_UNPROVEN' }
+    if (@($batch | ForEach-Object { $_.RolloutPath } | Sort-Object -Unique).Count -ne $batch.Count) {
+        throw 'BATCH_TARGET_UNPROVEN'
+    }
+    return $batch.ToArray()
+}
+
+function Assert-CcBatchEligibility([object[]]$Pins,[bool]$HasPrimary,[string]$Account,[datetime]$Now,[datetime]$LastSwitch) {
+    $first=if ($HasPrimary) { 1 } else { 0 }
+    for ($j=$first; $j -lt $Pins.Count; $j++) {
+        if (!(Test-CcAdditionalTask $Pins[$j] $Account $Now $LastSwitch)) { throw 'BATCH_TARGET_UNPROVEN' }
+    }
 }
 
 function Read-CcTaskSnapshot([scriptblock]$Provider,[string]$EventKey='') {
@@ -201,8 +236,8 @@ function Confirm-CcTaskPins {
         if ($boundAccount -and $candidate.PSObject.Properties['LimitAccountHash'] -and $candidate.LimitAccountHash -and
             $candidate.LimitAccountHash -cne $boundAccount) { throw 'TASK_TARGET_CHANGED' }
         if ($candidate.State -ceq $pin.State) {
-            if ($pin.State -ceq 'IN_PROGRESS' -and $pin.PSObject.Properties['LastStartedTsUtc'] -and
-                $pin.LastStartedTsUtc -is [datetime] -and $pin.LastStartedTsUtc -ne $candidate.LastStartedTsUtc) {
+            if ($pin.State -cin @('IN_PROGRESS','FAILED_USAGE_LIMIT') -and $pin.PSObject.Properties['LastStartedTsUtc'] -and
+                $pin.LastStartedTsUtc -is [datetime] -and (!$candidate.PSObject.Properties['LastStartedTsUtc'] -or $pin.LastStartedTsUtc -ne $candidate.LastStartedTsUtc)) {
                 throw 'TASK_TARGET_CHANGED'
             }
             if ($pin.PSObject.Properties['LastEventTimestampUtc'] -and $candidate.LastEventTimestampUtc -ne $pin.LastEventTimestampUtc -and
@@ -757,6 +792,9 @@ function New-PipelineResult {
         [string]$DetectedUnfinishedThreadIds = '',
         [string]$ContinuationStatus = 'NOT_RUN',
         [int]$ResumedTaskCount = 0,
+        [int]$ExternalTaskCount = 0,
+        [int]$SkippedTaskCount = 0,
+        [int]$UnverifiedTaskCount = 0,
         [bool]$LatchActive = $false
     )
 
@@ -785,6 +823,9 @@ function New-PipelineResult {
         DetectedUnfinishedThreadIds = $DetectedUnfinishedThreadIds
         ContinuationStatus          = $ContinuationStatus
         ResumedTaskCount            = $ResumedTaskCount
+        ExternalTaskCount           = $ExternalTaskCount
+        SkippedTaskCount            = $SkippedTaskCount
+        UnverifiedTaskCount         = $UnverifiedTaskCount
         SessionContinuationVerified = $SessionContinuationVerified
         LatchActive                 = $LatchActive
     }
@@ -985,6 +1026,7 @@ function Invoke-AutoSwitchAndRestartCore {
     $preRestartTasks = @()
     $preTaskIdsStr = ''
     $skipContinuation = $false
+    $batchChecked = $false
     if ($null -ne $PreRestartTaskProvider -or $AutoContinueTasks) {
         try {
             $allTasks = @(Read-CcTaskSnapshot $PreRestartTaskProvider $targetKey)
@@ -998,29 +1040,22 @@ function Invoke-AutoSwitchAndRestartCore {
                         $matchedKey = @($allTasks | Where-Object {
                             Test-CcTaskEvent $_ $targetKey $quotaAt $lastSwitch $activeCheck.ActiveAccountSha256Prefix
                         })
-                        if ($allowMultiDesktop) {
-                            if ($matchedKey.Count -lt 1) {
-                                return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_TARGET_UNPROVEN -Detail 'No unique original event target.'
-                            }
-                            if ($allTasks.Count -gt $MaxTasksToResume) {
-                                return New-PipelineResult -Status BLOCKED -ReasonCode TOO_MANY_UNFINISHED_TASKS -Detail ("Found $($allTasks.Count) unfinished tasks which exceeds MaxTasksToResume=$MaxTasksToResume.")
-                            }
-                            $selected = @($allTasks)
-                        } else {
-                            if ($matchedKey.Count -ne 1) {
-                                return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_TARGET_UNPROVEN -Detail 'No unique original event target.'
-                            }
-                            $selected = $matchedKey
+                        if ($matchedKey.Count -ne 1) {
+                            return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_TARGET_UNPROVEN -Detail 'No unique original event target.'
+                        }
+                        $selected = $matchedKey
+                        if ($allowMultiDesktop -and $allTasks.Count -gt 1) {
+                            $selected = @(Select-CcDesktopBatch $allTasks $matchedKey[0] $activeCheck.ActiveAccountSha256Prefix $quotaAt $lastSwitch $MaxTasksToResume)
+                            $batchChecked=$true
                         }
                     }
                 } elseif ($MultiTaskPolicy -ceq 'ResumeLatest' -and $allTasks.Count -gt 0) {
                     # Older running watchers have no source binding for threshold notifications.
                     return New-PipelineResult -Status BLOCKED -ReasonCode TRIGGER_IDENTITY_REQUIRED -Detail 'Legacy caller did not bind the event. No latest-task fallback.'
-                } elseif ($allowMultiDesktop) {
-                    if ($allTasks.Count -gt $MaxTasksToResume) {
-                        return New-PipelineResult -Status BLOCKED -ReasonCode TOO_MANY_UNFINISHED_TASKS -Detail ("Found $($allTasks.Count) unfinished tasks which exceeds MaxTasksToResume=$MaxTasksToResume.")
-                    }
-                    $selected = @($allTasks)
+                } elseif ($allowMultiDesktop -and $MultiTaskPolicy -cne 'SwitchOnly' -and ($allTasks.Count -gt 1 -or
+                    ($allTasks.Count -eq 1 -and $allTasks[0].State -ceq 'FAILED_USAGE_LIMIT'))) {
+                    $selected = @(Select-CcDesktopBatch $allTasks $null $activeCheck.ActiveAccountSha256Prefix $quotaAt $lastSwitch $MaxTasksToResume)
+                    $batchChecked=$true
                 } elseif ($allTasks.Count -gt 1 -and (!$AllowMultipleTasks -or $UnattendedAutoSwitch)) {
                     if ($MultiTaskPolicy -ceq 'SwitchOnly') { $skipContinuation = $true; $selected = @() }
                     else {
@@ -1230,7 +1265,9 @@ function Invoke-AutoSwitchAndRestartCore {
             if ($AutoContinueTasks) {
                 $preRestartTasks = @(Confirm-CcTaskPins -Pins $preRestartTasks -Current $currentTasks -SkipContinuation $skipContinuation -ExpectedAccount $activeCheck.ActiveAccountSha256Prefix)
                 if (!$SkipRestart) {
-                    Assert-CcNoOtherWork $preRestartTasks $currentTasks
+                    if ($batchChecked) {
+                        Assert-CcBatchEligibility $preRestartTasks ([bool]$targetKey) $activeCheck.ActiveAccountSha256Prefix ([datetime](& $ClockProvider)) $lastSwitch
+                    }
                     Assert-CcContinuationReady $ContinuationCheckProvider $preRestartTasks
                 }
             } elseif (!$SkipRestart) {
@@ -1515,11 +1552,23 @@ function Invoke-AutoSwitchAndRestartCore {
         $contCode   = if ($null -ne $contRes) { [string]$contRes.ReasonCode } else { 'CONTINUATION_UNVERIFIED' }
         $contDetail = if ($null -ne $contRes) { [string]$contRes.Detail } else { 'No continuation result returned.' }
         $resumedCnt = if ($null -ne $contRes) { [int]$contRes.ResumedCount } else { 0 }
+        $externalCnt=0; $skippedCnt=0; $unverifiedCnt=0
+        if ($contRes -and $contRes.PSObject.Properties['ExternalCount']) { $externalCnt=[int]$contRes.ExternalCount }
+        if ($contRes -and $contRes.PSObject.Properties['SkippedCount']) { $skippedCnt=[int]$contRes.SkippedCount }
+        $unverifiedCnt=[Math]::Max(0,($preRestartTasks.Count-$resumedCnt-$externalCnt-$skippedCnt))
         $firstReportDetail = ''
-        if ($null -ne $contRes -and $null -ne $contRes.PSObject.Properties['TaskReports'] -and @($contRes.TaskReports).Count -gt 0) {
-            $firstReportDetail = ' [' + [string](@($contRes.TaskReports)[0].Action) + ': ' + [string](@($contRes.TaskReports)[0].Detail) + ']'
+        if ($contRes -and $contRes.PSObject.Properties['TaskReports']) {
+            $actions=@(foreach ($entry in @($contRes.TaskReports)) {
+                if ($entry -and $entry.PSObject.Properties['Action'] -and [string]$entry.Action -cmatch '^[A-Z_]{1,64}$') { [string]$entry.Action }
+            })
+            if ($actions.Count) { $firstReportDetail=' ['+($actions -join ', ')+']' }
         }
 
+        if ($contOk -and ($resumedCnt -ne $preRestartTasks.Count -or $externalCnt -or $skippedCnt -or $unverifiedCnt)) {
+            $contOk=$false
+            $contCode='CONTINUATION_COUNTS_INCONSISTENT'
+            $contStatus='CONTINUATION_UNVERIFIED'
+        }
         if ($contOk) {
             $finalSt = if ($preRestartTasks.Count -gt 0) { 'SWITCH_RESTART_AND_CONTINUATION_VERIFIED' } else { 'SWITCH_AND_RESTART_VERIFIED' }
             return New-PipelineResult -Status $finalSt -ReasonCode 'OK' `
@@ -1542,7 +1591,7 @@ function Invoke-AutoSwitchAndRestartCore {
                 -DetectedUnfinishedTaskCount $preRestartTasks.Count `
                 -DetectedUnfinishedThreadIds $preTaskIdsStr `
                 -ContinuationStatus $contStatus `
-                -ResumedTaskCount $resumedCnt -LatchActive $false
+            -ResumedTaskCount $resumedCnt -ExternalTaskCount $externalCnt -SkippedTaskCount $skippedCnt -UnverifiedTaskCount $unverifiedCnt -LatchActive $false
         }
 
         return New-PipelineResult -Status 'SWITCH_RESTART_OK_CONTINUATION_UNVERIFIED' -ReasonCode $contCode `
@@ -1565,7 +1614,7 @@ function Invoke-AutoSwitchAndRestartCore {
             -DetectedUnfinishedTaskCount $preRestartTasks.Count `
             -DetectedUnfinishedThreadIds $preTaskIdsStr `
             -ContinuationStatus $contStatus `
-            -ResumedTaskCount $resumedCnt -LatchActive $false
+            -ResumedTaskCount $resumedCnt -ExternalTaskCount $externalCnt -SkippedTaskCount $skippedCnt -UnverifiedTaskCount $unverifiedCnt -LatchActive $false
     }
 
     return New-PipelineResult -Status 'SWITCH_AND_RESTART_VERIFIED' -ReasonCode 'OK' `
@@ -2267,7 +2316,7 @@ try {
         if ($launchedViaDeepLink) {
             $launch = [pscustomobject]@{ RootPid=$newRootPid; CreatedUtc=$newTree.CreatedUtc
                 InputTick=$launchInput.InputTick; ForegroundPid=$launchInput.ForegroundPid
-                CursorPid=$launchInput.CursorPid; ThreadId=$firstTid; RequestedUtc=$launchTime }
+                CursorPid=$launchInput.CursorPid; ThreadId=$firstTid; RequestedUtc=$launchTime; BatchGuard=@{} }
             if ($newTree.CreatedUtc -lt $launchTime.AddMilliseconds(-1)) { $launch.InputTick = -1L }
         }
         return [pscustomobject]@{ RestartVerified=$true; NewRootPid=$newRootPid; ReasonCode='OK'; Detail='Desktop restart verified.'
@@ -2315,6 +2364,9 @@ try {
         $wtFlg   = $waitTaskFlg
         $rsFlg   = $restoreFlg
         $seqState = @{ Index = 0 }
+        if ($ContinuationMode -ceq 'DesktopUiResume' -and @($tasks).Count -gt 1 -and
+            ($null -eq $launchCopy -or !$launchCopy.PSObject.Properties['BatchGuard'] -or
+             $launchCopy.ThreadId -ine $tasks[0].ThreadId)) { throw 'DESKTOP_BATCH_LAUNCH_UNPROVEN' }
         return Invoke-CodexTaskContinuationCore `
             -PreRestartTasks $tasks `
             -RestartCompletedAtUtc $rdUtc `
@@ -2327,7 +2379,7 @@ try {
             -RolloutStateProvider ({ param($p) & $fnState -FilePath $p }.GetNewClosure()) `
             -ResumeExecutor ({
                 param($t, $m, $pr)
-                $inWinNav = ($seqState.Index -gt 0) -or ($null -ne $launchCopy -and $launchCopy.PSObject.Properties['ThreadId'] -and [string]$launchCopy.ThreadId -ine [string]$t.ThreadId)
+                $inWinNav = $seqState.Index -gt 0
                 $seqState.Index++
                 & $fnExec -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $rdUtc -WaitForCompletion:$wtFlg -RestoreWindowIfMinimized:$rsFlg -DesktopLaunch $launchCopy -NavigateWithinWindow:$inWinNav -HeadlessExecOnly -WriterState $writerCopy
             }.GetNewClosure())

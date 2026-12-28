@@ -344,7 +344,9 @@ try {
     $r3E = Invoke-CodexTaskContinuationCore -PreRestartTasks $foundDefault.UnfinishedTasks -RestartCompletedAtUtc $restartUtc -ResumeTasks `
         -RolloutStateProvider ({ param($p) Get-CodexRolloutLifecycleState -FilePath $p }) `
         -ResumeExecutor ({ param($t,$m,$pr) $dupCalls.Count++; return [pscustomobject]@{ InvokedOk = $true; Detail = '' } }.GetNewClosure())
-    Assert-Equal $r3E.Status 'CONTINUATION_VERIFIED' '3E: already resumed externally verified'
+    Assert-Equal $r3E.ReasonCode 'DESKTOP_EXTERNAL_TURN' '3E: external recovery distinct from automatic verification'
+    Assert-Equal $r3E.ResumedCount 0 '3E: external recovery never counts as auto-send'
+    Assert-Equal $r3E.ExternalCount 1 '3E: external turn separately reported'
     Assert-Equal $r3E.TaskReports[0].Action 'ALREADY_RESUMED_EXTERNALLY' '3E: anti-duplicate action'
     Assert-Equal $dupCalls.Count 0 '3E: MUST NOT send duplicate continuation prompt'
 
@@ -859,12 +861,12 @@ try {
     Assert-Equal $attempt.ReasonCode 'DESKTOP_FOCUS_UNAVAILABLE' 'Failed focus before write is not an uncertain send'
     Assert-Equal $focusMock.Sends 0 'Never send on focus failure'
 
-    # Hidden collapsed/offscreen mirror row is accepted only when index proves uniqueness and titles match verbatim.
+    # Hidden exact-title mirror DOM row in real OpenAI.Codex Desktop accepted ONLY with unique non-truncated index; conflicts/truncations/visible duplicates still rejected.
     $mirrorSel = [pscustomobject]@{Title=$label;Selected=$true;RuntimeId='sel-1';Visible=$true;ThreadId='';Conflict=$false}
     $mirrorHid = [pscustomobject]@{Title=$label;Selected=$false;RuntimeId='hid-1';Visible=$false;ThreadId='';Conflict=$false}
-    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorHid) $label $tidA $mapOk) 'sel-1' 'Visible selected + hidden verbatim mirror allowed with unique live index'
+    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorHid) $label $tidA $mapOk) 'sel-1' 'Real Desktop unbound hidden mirror accepted with unique non-truncated index'
     $offUnbound = $mirrorSel.PSObject.Copy(); $offUnbound.Visible = $false
-    Assert-Equal (Get-CcUniqueSelectedRow @($offUnbound,$mirrorHid) $label $tidA $mapOk -ForReveal) '' 'ForReveal still rejects unbound offscreen namesake'
+    Assert-Equal (Get-CcUniqueSelectedRow @($offUnbound,$mirrorHid) $label $tidA $mapOk -ForReveal) '' 'ForReveal rejects unbound offscreen namesake before ScrollIntoView'
     $boundSel=$mirrorSel.PSObject.Copy();$boundSel.ThreadId=$tidA
     $boundHid=$mirrorHid.PSObject.Copy();$boundHid.ThreadId=$tidA
     Assert-Equal (Get-CcUniqueSelectedRow @($boundSel,$boundHid) $label $tidA $mapOk) 'sel-1' 'Explicitly bound mirror accepted'
@@ -873,6 +875,7 @@ try {
     Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorHid) $label $tidA $exactDupIdx) '' 'Hidden mirror row rejected when index collides'
     $mirrorSelTrunc = [pscustomobject]@{Title='Synthetic long title...';Selected=$true;RuntimeId='sel-t';Visible=$true;ThreadId='';Conflict=$false}
     $mirrorHidTrunc = [pscustomobject]@{Title='Synthetic long title...';Selected=$false;RuntimeId='hid-t';Visible=$false;ThreadId='';Conflict=$false}
+    Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSelTrunc,$mirrorHidTrunc) $label $tidA $mapOk) '' 'Truncated unbound hidden mirror row rejected even with unique index'
     Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSelTrunc,$mirrorHidTrunc) $label $tidA $matchTwo) '' 'Truncated hidden mirror row rejected on prefix collision'
     $mirrorForeign = $mirrorHid.PSObject.Copy(); $mirrorForeign.ThreadId = $tidB
     Assert-Equal (Get-CcUniqueSelectedRow @($mirrorSel,$mirrorForeign) $label $tidA $mapOk) '' 'Hidden mirror row with foreign UUID rejected'
@@ -1157,7 +1160,11 @@ try {
         $wantSend=[int]($variant -in @('transientThenOk','lateAck','unknownSend','noProgress'))
         Assert-Equal $ctx.Sends $wantSend "End-to-end number of sends: $variant"
         Assert-Equal $ctx.Clears 0 "No foreign cleanup: $variant"
-        Assert-Equal $one.SessionContinuationVerified ($variant -in @('transientThenOk','lateAck','newTurnAlready','changedDuringWait')) "Proof: $variant"
+        Assert-Equal $one.SessionContinuationVerified ($variant -in @('transientThenOk','lateAck')) "Proof: $variant"
+        if ($variant -in @('newTurnAlready','changedDuringWait')) {
+            Assert-Equal $one.ExternalCount 1 "External recovery counted $variant"
+            Assert-Equal $one.ResumedCount 0 "External recovery is not an automatic send $variant"
+        }
         if ($variant -eq 'permanentBlock') {Assert-Equal $ctx.Rounds 5 'Readiness capped at five'}
         if ($variant -eq 'userIntervened') {Assert-Equal $one.ReasonCode 'DESKTOP_INPUT_CHANGED_AFTER_WRITE' 'UUID mode detects input change'}
         if ($variant -eq 'draftSame') {Assert-Equal $ctx.Writes 0 'Never adopt matching drafts'}
@@ -1448,7 +1455,16 @@ try {
     Assert-True (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid1 -DesktopLaunch $navLaunch) 'Launch thread verified via root cmdline'
     Assert-True (-not (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid2 -DesktopLaunch $navLaunch)) 'Different thread fails without NavigateWithinWindow'
     Assert-True (-not (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid2 -DesktopLaunch $navLaunch -NavigateWithinWindow)) 'NavigateWithinWindow requires InWindowNavDispatched'
-    Assert-True (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid2 -DesktopLaunch $navLaunch -NavigateWithinWindow -InWindowNavDispatched) 'Dispatched in-window navigation verifies 2nd thread when root launch matches tid1'
+    Assert-True (!(Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched)) 'Dispatch alone cannot identify a second thread'
+    Assert-True (!(Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched -NavigationCompleted)) 'A matching title alone cannot identify a second thread'
+    Assert-True (!(Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched -NavigationCompleted -ObservedThreadId $navTid1)) 'Old UUID cannot identify next thread'
+    Assert-True (!(Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched -ObservedThreadId $navTid2)) 'Navigation timeout refuses submission'
+    Assert-True (Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched -NavigationCompleted -ObservedThreadId $navTid2) 'Independent UUID and navigation proof accepted'
+    Assert-True (Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched -NavigationCompleted -AllowTitleAndSelectionShift -PreviousTitle 'Task Alpha' -CurrentTitle 'Task Beta' -PreviousSelectionKey '1|2|row1' -CurrentSelectionKey '1|2|row2' -TitleUniqueInIndex:$true) 'No-UUID Desktop multi-task accepted only with unique index + distinct title + distinct sidebar SelectionKey shift'
+    Assert-True (!(Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched -NavigationCompleted -ObservedThreadId $navTid1 -AllowTitleAndSelectionShift -PreviousTitle 'Task Alpha' -CurrentTitle 'Task Beta' -PreviousSelectionKey '1|2|row1' -CurrentSelectionKey '1|2|row2' -TitleUniqueInIndex:$true)) 'Foreign or old UIA UUID overrides title/selection shift and rejects'
+    Assert-True (!(Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched -NavigationCompleted -AllowTitleAndSelectionShift -PreviousTitle 'Task Alpha' -CurrentTitle 'Task Beta' -PreviousSelectionKey '1|2|row1' -CurrentSelectionKey '1|2|row1' -TitleUniqueInIndex:$true)) 'Unchanged sidebar SelectionKey rejected during in-window nav'
+    Assert-True (!(Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched -NavigationCompleted -AllowTitleAndSelectionShift -PreviousTitle 'Task Alpha' -CurrentTitle 'Task Alpha' -PreviousSelectionKey '1|2|row1' -CurrentSelectionKey '1|2|row2' -TitleUniqueInIndex:$true)) 'Identical previous/current title rejected during in-window nav'
+    Assert-True (!(Test-CcEffectiveThreadNavVerified $navCmd $navTid2 $navLaunch -NavigateWithinWindow -InWindowNavDispatched -NavigationCompleted -AllowTitleAndSelectionShift -PreviousTitle 'Task Alpha' -CurrentTitle 'Task Beta' -PreviousSelectionKey '1|2|row1' -CurrentSelectionKey '1|2|row2' -TitleUniqueInIndex:$false)) 'Non-unique index title rejected during in-window nav'
     Assert-True (-not (Test-CcEffectiveThreadNavVerified -RootCommandLine $navCmd -ThreadId $navTid1 -DesktopLaunch $navLaunch -NavigateWithinWindow -InWindowNavDispatched)) 'In-window mode rejects navigating back onto launch threadId itself'
     Assert-True (-not (Test-CcEffectiveThreadNavVerified -RootCommandLine 'C:\app\ChatGPT.exe' -ThreadId $navTid2 -DesktopLaunch $navLaunch -NavigateWithinWindow -InWindowNavDispatched)) 'In-window navigation rejects when root cmdline lacked original deep link'
 
@@ -1504,6 +1520,71 @@ try {
         }.GetNewClosure()) `
         -ResumeExecutor ({ param($t,$m,$pr) if($t.ThreadId -eq $navTid2){ return [pscustomobject]@{ InvokedOk=$false; ReasonCode='DESKTOP_TITLE_AMBIGUOUS'; Detail='ambig' } }; return [pscustomobject]@{ InvokedOk=$true; NewTurnId='new-turn-1'; ReasonCode='OK' } }.GetNewClosure())
     Assert-True ((-not $mtPart.SessionContinuationVerified) -and $mtPart.ResumedCount -eq 1 -and $mtPart.ReasonCode -ceq 'DESKTOP_TITLE_AMBIGUOUS') 'Partial multi-task reports 1/2 resumed cleanly without losing failure reason'
+    $navLaunch | Add-Member BatchGuard @{}
+    $navLaunch | Add-Member InputTick 100L
+    $navLaunch | Add-Member ForegroundPid 5001
+    $navLaunch | Add-Member CursorPid 5002
+    $batchState=Get-CcBatchState $navLaunch $navLaunch 1234 $navLaunch.CreatedUtc ([IntPtr]1) ([IntPtr]2) $false
+    $again=Get-CcBatchState $navLaunch $navLaunch 1234 $navLaunch.CreatedUtc ([IntPtr]1) ([IntPtr]2) $true
+    Assert-True ([object]::ReferenceEquals($batchState,$again)) 'One guard shared across the batch'
+    $guardedInput=Update-CcInputGuard $again ([pscustomobject]@{InputTick=120;ForegroundPid=1234;CursorPid=1234})
+    Assert-True ($guardedInput -ne 100) 'Input guarded in live target'
+    $blockedReset=$false
+    try{[void](Get-CcBatchState $navLaunch $navLaunch 1234 $navLaunch.CreatedUtc ([IntPtr]1) ([IntPtr]2) $true)}catch{$blockedReset=$_.Exception.Message -eq 'DESKTOP_BATCH_CONTEXT_CHANGED'}
+    Assert-True $blockedReset 'Input refusal cannot reset between tasks'
+    $newSample=[pscustomobject]@{InputTick=150;ForegroundPid=5001;CursorPid=5002}
+    Assert-True ((Update-CcInputGuard $batchState $newSample) -ne 100) 'Outside input cannot revive interrupted batch'
+    Assert-True (!(Test-CcNavigationWindow $false $restartUtc $restartUtc)) 'Dispatch alone insufficient'
+    Assert-True (Test-CcNavigationWindow $true $restartUtc $restartUtc.AddSeconds(1)) 'Independent navigation time budget'
+    Assert-True (!(Test-CcNavigationWindow $true $restartUtc $restartUtc.AddSeconds(-1))) 'Clock rollback blocked'
+    Assert-True (!(Test-CcNavigationWindow $true $restartUtc $restartUtc.AddSeconds(31))) 'Expired navigation proof blocked'
+    foreach($cause in @('DESKTOP_LAUNCH_OR_INPUT_CHANGED','DESKTOP_INPUT_CHANGED_AFTER_WRITE','DESKTOP_SEND_UNCERTAIN',
+        'DESKTOP_COMPOSER_NOT_EMPTY','DESKTOP_IDENTITY_CHANGED','DESKTOP_SUBMITTED_UNVERIFIED','DESKTOP_NAVIGATION_TIMEOUT',
+        'DESKTOP_DRAFT_UNPROVEN','EXCEPTION','EXTERNAL','MISSING','NO_PROGRESS','STALE_TARGET')){
+        $track=@{Calls=0;Reads=0;BReads=0}
+        $receiptPath=Join-Path $tempRoot ('batch-'+$cause)
+        $batchArgs=@{PreRestartTasks=@($mtT1,$mtT2);RestartCompletedAtUtc=$restartUtc;ResumeTasks=$true
+            ContinuationMode='DesktopUiResume';AllowMultipleTasks=$true;MaxTasksToResume=2;ReceiptRoot=$receiptPath
+            RolloutStateProvider={
+                param($file)
+                $track.Reads++
+                if($file -ceq $mtT2.RolloutPath){$track.BReads++;return $mtT2}
+                if($cause -ceq 'MISSING'){return $null}
+                if($cause -ceq 'STALE_TARGET'){$wrong=$mtT1.PSObject.Copy();$wrong.RolloutPath='other';return $wrong}
+                if($cause -ceq 'EXTERNAL'){
+                    $advanced=$mtT1.PSObject.Copy();$advanced.FileLength=200L;$advanced.LastStartedTurnId='external'
+                    $advanced.UnfinishedTurnId='external';$advanced.LastStartedTsUtc=$restartUtc.AddSeconds(1)
+                    return $advanced
+                }
+                return $mtT1
+            }
+            ResumeExecutor={
+                param($t,$m,$pr)
+                $track.Calls++
+                if($cause -ceq 'EXCEPTION'){throw 'synthetic'}
+                if($cause -ceq 'NO_PROGRESS'){return [pscustomobject]@{InvokedOk=$true;NewTurnId='new'}}
+                return [pscustomobject]@{InvokedOk=$false;ReasonCode=$cause;Detail='synthetic'}
+            }}
+        $outcome=Invoke-CodexTaskContinuationCore @batchArgs
+        Assert-True (!$outcome.SessionContinuationVerified) "No success after $cause"
+        Assert-Equal $outcome.SkippedCount 1 "Second task skipped $cause"
+        Assert-Equal $outcome.TaskReports[1].Action 'BATCH_STOPPED' "Stop reason $cause"
+        Assert-Equal $outcome.ResumedCount 0 "No extra automatic completion $cause"
+        Assert-Equal $outcome.ExternalCount ([int]($cause -eq 'EXTERNAL')) "Separate external count $cause"
+        Assert-Equal $outcome.UnverifiedCount ([int]($cause -ne 'EXTERNAL')) "Separate unverified count $cause"
+        Assert-Equal $track.Calls ([int]($cause -notin @('MISSING','EXTERNAL','STALE_TARGET'))) "No second execution $cause"
+        Assert-Equal $track.BReads 0 "No navigation or read for B after $cause"
+        Assert-True (!(Test-Path -LiteralPath (Get-CcTurnReceiptPath $receiptPath $mtT2))) "No receipt for skipped B $cause"
+    }
+    Assert-Equal (Get-CcObservedSidebarThread @($boundSel) $tidA) $tidA 'Use actual selected UUID'
+    Assert-Equal (Get-CcObservedSidebarThread @($boundSel) $tidB) '' 'Foreign UUID rejected'
+    Assert-Equal (Get-CcObservedSidebarThread @($mirrorSel) $tidA) '' 'No inferred UUID for navigation'
+    Assert-Equal (Get-CcObservedSidebarThread @($boundSel,$boundSel) $tidA) '' 'Ambiguous selection has no proof'
+    $badRow=$boundSel.PSObject.Copy(); $badRow.Visible=$false
+    Assert-Equal (Get-CcObservedSidebarThread @($badRow) $tidA) '' 'Hidden row does not prove next target'
+    $terminalChange=$limited.PSObject.Copy()
+    $terminalChange.LastStartedTsUtc=$limited.LastStartedTsUtc.AddSeconds(1)
+    Assert-True (!(Test-CcSameOpenTurn $limited $terminalChange)) 'Same terminal event cannot change start identity'
 
     Write-Output "ALL $($script:PassedAssertions) STAGE-3 TASK CONTINUATION OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CODEX SESSIONS TOUCHED)."
     exit 0

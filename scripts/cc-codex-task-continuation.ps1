@@ -24,7 +24,7 @@ param(
     [ValidateSet('DesktopUiResume', 'ExecResume')]
     [string]$ContinuationMode = 'DesktopUiResume',
     [switch]$AllowMultipleTasks,
-    [int]$MaxTasksToResume = 3,
+    [ValidateRange(1,5)][int]$MaxTasksToResume = 3,
     [switch]$WaitForCompletion,
     [int]$VerifyStartTimeoutSec = 30,
     [switch]$RestoreWindowIfMinimized,
@@ -35,6 +35,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'cc-codex-config.ps1')
 
 function Get-DefaultContinuationPrompt {
     # Exact 6-char Chinese prompt built strictly from Unicode code points (pure 7-bit ASCII source).
@@ -672,8 +673,9 @@ function Test-CcSameOpenTurn($Original,$Current) {
     if ($Current.State -ceq $Original.State) {
         if ($Original.PSObject.Properties['LimitAccountHash'] -and $Original.LimitAccountHash -and
             $Original.LimitAccountHash -cne $Current.LimitAccountHash) { return $false }
-        if ($Original.State -ceq 'IN_PROGRESS' -and $Original.PSObject.Properties['LastStartedTsUtc'] -and
-            $Original.LastStartedTsUtc -is [datetime] -and $Current.LastStartedTsUtc -ne $Original.LastStartedTsUtc) { return $false }
+        if ($Original.State -cin @('IN_PROGRESS','FAILED_USAGE_LIMIT') -and $Original.PSObject.Properties['LastStartedTsUtc'] -and
+            $Original.LastStartedTsUtc -is [datetime] -and (!$Current.PSObject.Properties['LastStartedTsUtc'] -or
+            $Current.LastStartedTsUtc -ne $Original.LastStartedTsUtc)) { return $false }
         return ($Current.LastEventTimestampUtc -eq $Original.LastEventTimestampUtc -or (Test-CcTurnProgress $Original $Current))
     }
     if ($Original.State -ceq 'IN_PROGRESS' -and $Current.State -ceq 'FAILED_USAGE_LIMIT') {
@@ -716,7 +718,7 @@ function Invoke-CodexTaskContinuationCore {
         [ValidateSet('DesktopUiResume', 'ExecResume', 'QueueResume')]
         [string]$ContinuationMode = 'DesktopUiResume',
         [switch]$AllowMultipleTasks,
-        [int]$MaxTasksToResume = 3,
+        [ValidateRange(1,5)][int]$MaxTasksToResume = 3,
         [string]$ContinuationPrompt = '',
         [string]$ReceiptRoot = '',
         [switch]$InteractiveCli,
@@ -809,10 +811,19 @@ function Invoke-CodexTaskContinuationCore {
     $effectivePrompt = if ([string]::IsNullOrWhiteSpace($ContinuationPrompt)) { Get-DefaultContinuationPrompt } else { $ContinuationPrompt }
     $reports = New-Object 'System.Collections.Generic.List[object]'
     $verifiedCount = 0
+    $externalCount = 0
+    $skippedCount = 0
     $allVerified = $true
     $firstFailureCode = ''
     $processedIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($task in $tasks) {
+        # All desktop tasks share one UI. Once an outcome is uncertain, never navigate
+        # again, reserve another turn, or invoke another callback in this batch.
+        if (!$allVerified -and $ContinuationMode -ceq 'DesktopUiResume') {
+            $skippedCount++
+            $reports.Add([pscustomobject]@{ThreadId=$task.ThreadId;Action='BATCH_STOPPED';Verified=$false;Detail='Stopped after earlier uncertainty.'})
+            continue
+        }
         if (!(Test-CcThreadId $task.ThreadId) -or !$processedIds.Add([string]$task.ThreadId)) {
             $allVerified=$false
             if (!$firstFailureCode) { $firstFailureCode='INVALID_OR_DUPLICATE_THREAD' }
@@ -828,26 +839,12 @@ function Invoke-CodexTaskContinuationCore {
         }
         if ($null -ne $preCheckState) {
             $already = Test-RolloutShowsNewResumedTurn -PreTask $task -PostState $preCheckState -RestartCompletedAtUtc $RestartCompletedAtUtc
-            if ($already.Verified -and $ContinuationMode -ceq 'ExecResume' -and !$InteractiveCli) {
-                # An external turn is not evidence of this child's completion.
-                $allVerified=$false
-                if (!$firstFailureCode) { $firstFailureCode='CLI_EXTERNAL_TURN' }
-                $reports.Add([pscustomobject]@{ThreadId=$task.ThreadId; Action='ALREADY_RESUMED_EXTERNALLY'; Verified=$false
-                    Detail='External turn detected. No CLI launched.'})
-                continue
-            }
             if ($already.Verified) {
-                $verifiedCount++
-                $reports.Add([pscustomobject]@{
-                    ThreadId  = [string]$task.ThreadId
-                    CwdLeaf   = [string]$task.CwdLeaf
-                    PreState  = [string]$task.State
-                    OldTurnId = [string]$task.UnfinishedTurnId
-                    NewTurnId = [string]$already.NewTurnId
-                    Action    = 'ALREADY_RESUMED_EXTERNALLY'
-                    Verified  = $true
-                    Detail    = 'Thread already started a new turn after restart; skipped duplicate continuation.'
-                })
+                $allVerified=$false
+                $externalCount++
+                $firstFailureCode=if ($ContinuationMode -ceq 'ExecResume') {'CLI_EXTERNAL_TURN'} else {'DESKTOP_EXTERNAL_TURN'}
+                $reports.Add([pscustomobject]@{ThreadId=$task.ThreadId; Action='ALREADY_RESUMED_EXTERNALLY'; Verified=$false
+                    Detail='New external turn detected before submission. No send.'})
                 continue
             }
         }
@@ -888,6 +885,14 @@ function Invoke-CodexTaskContinuationCore {
 
         $cliTitle = if ($null -ne $execRes -and $execRes.PSObject.Properties['CliWindowTitle'] -and $null -ne $execRes.CliWindowTitle) { [string]$execRes.CliWindowTitle } else { '' }
         $cliPid   = if ($null -ne $execRes -and $execRes.PSObject.Properties['CliProcessId'] -and $null -ne $execRes.CliProcessId) { [int]$execRes.CliProcessId } else { 0 }
+        if ($null -ne $execRes -and $execRes -isnot [array] -and $execRes.PSObject.Properties['ReasonCode'] -and
+            $execRes.ReasonCode -ceq 'DESKTOP_EXTERNAL_TURN') {
+            $externalCount++
+            $allVerified=$false
+            $firstFailureCode='DESKTOP_EXTERNAL_TURN'
+            $reports.Add([pscustomobject]@{ThreadId=$task.ThreadId; Action='ALREADY_RESUMED_EXTERNALLY';Verified=$false;Detail='Turn advanced before writing.'})
+            continue
+        }
 
         if ($null -eq $execRes -or $execRes -is [array] -or !$execRes.PSObject.Properties['InvokedOk'] -or
             $execRes.InvokedOk -isnot [bool] -or !$execRes.InvokedOk) {
@@ -904,7 +909,7 @@ function Invoke-CodexTaskContinuationCore {
                 PreState       = [string]$task.State
                 OldTurnId      = [string]$task.UnfinishedTurnId
                 NewTurnId      = ''
-                Action         = $ContinuationMode
+                Action         = $firstFailureCode
                 Verified       = $false
                 CliWindowTitle = $cliTitle
                 CliProcessId   = $cliPid
@@ -972,6 +977,9 @@ function Invoke-CodexTaskContinuationCore {
             Detail                      = "Verified continuation on $verifiedCount/$($tasks.Count) unfinished Codex Desktop task(s)."
             DetectedCount               = $tasks.Count
             ResumedCount                = $verifiedCount
+            ExternalCount               = 0
+            SkippedCount                = 0
+            UnverifiedCount             = 0
             SessionContinuationVerified = $true
             TaskReports                 = $reports.ToArray()
         }
@@ -980,9 +988,12 @@ function Invoke-CodexTaskContinuationCore {
     return [pscustomobject]@{
         Status                      = 'CONTINUATION_UNVERIFIED'
         ReasonCode                  = if ($firstFailureCode -ne '') { $firstFailureCode } else { 'CONTINUATION_UNVERIFIED' }
-        Detail                      = "Only $verifiedCount/$($tasks.Count) unfinished task(s) verified resumed; inspect TaskReports."
+        Detail                      = "Automatic=$verifiedCount external=$externalCount skipped=$skippedCount unverified=$($tasks.Count-$verifiedCount-$externalCount-$skippedCount)."
         DetectedCount               = $tasks.Count
         ResumedCount                = $verifiedCount
+        ExternalCount               = $externalCount
+        SkippedCount                = $skippedCount
+        UnverifiedCount             = ($tasks.Count-$verifiedCount-$externalCount-$skippedCount)
         SessionContinuationVerified = $false
         TaskReports                 = $reports.ToArray()
     }
@@ -1235,16 +1246,39 @@ function Test-CcEffectiveThreadNavVerified {
         [Parameter(Mandatory = $true)][string]$ThreadId,
         [AllowNull()]$DesktopLaunch = $null,
         [switch]$NavigateWithinWindow,
-        [switch]$InWindowNavDispatched
+        [switch]$InWindowNavDispatched,
+        [string]$ObservedThreadId = '',
+        [switch]$NavigationCompleted,
+        [switch]$AllowTitleAndSelectionShift,
+        [string]$PreviousTitle = '',
+        [string]$CurrentTitle = '',
+        [string]$PreviousSelectionKey = '',
+        [string]$CurrentSelectionKey = '',
+        [bool]$TitleUniqueInIndex = $false
     )
     if ($null -eq $DesktopLaunch -or !(Test-CcThreadId $ThreadId)) { return $false }
     if (-not $NavigateWithinWindow) {
         return (Test-CcRootCmdMatchesThreadDeepLink -RootCommandLine $RootCommandLine -ThreadId $ThreadId)
     }
-    if (-not $InWindowNavDispatched) { return $false }
+    if (!$InWindowNavDispatched -or !$NavigationCompleted) { return $false }
     if (!$DesktopLaunch.PSObject.Properties['ThreadId'] -or !(Test-CcThreadId ([string]$DesktopLaunch.ThreadId))) { return $false }
     if ([string]::Equals([string]$DesktopLaunch.ThreadId, $ThreadId, [StringComparison]::OrdinalIgnoreCase)) { return $false }
-    return (Test-CcRootCmdMatchesThreadDeepLink -RootCommandLine $RootCommandLine -ThreadId ([string]$DesktopLaunch.ThreadId))
+    if (!(Test-CcRootCmdMatchesThreadDeepLink -RootCommandLine $RootCommandLine -ThreadId ([string]$DesktopLaunch.ThreadId))) { return $false }
+    if (![string]::IsNullOrWhiteSpace($ObservedThreadId)) {
+        return ((Test-CcThreadId $ObservedThreadId) -and $ObservedThreadId -ieq $ThreadId)
+    }
+    if (-not $AllowTitleAndSelectionShift -or -not $TitleUniqueInIndex) { return $false }
+    if ([string]::IsNullOrWhiteSpace($PreviousTitle) -or [string]::IsNullOrWhiteSpace($CurrentTitle) -or
+        [string]::IsNullOrWhiteSpace($PreviousSelectionKey) -or [string]::IsNullOrWhiteSpace($CurrentSelectionKey)) {
+        return $false
+    }
+    if ([string]::Equals($PreviousTitle, $CurrentTitle, [StringComparison]::Ordinal) -or
+        [string]::Equals($PreviousSelectionKey, $CurrentSelectionKey, [StringComparison]::Ordinal) -or
+        (Test-DesktopThreadTitleMatches -ExpectedTitle $PreviousTitle -ActualTitle $CurrentTitle) -or
+        (Test-DesktopThreadTitleMatches -ExpectedTitle $CurrentTitle -ActualTitle $PreviousTitle)) {
+        return $false
+    }
+    return $true
 }
 
 function Resolve-CcScopedInputStamp {
@@ -1359,18 +1393,17 @@ function Get-CcUniqueSelectedRow([object[]]$Rows,[string]$ExpectedTitle,[string]
             $selectedMatchCount++
             continue
         }
-        # A hidden namesake is a mirror when index uniqueness proves no collision and titles match verbatim.
-        # Offscreen reveal (-ForReveal) still requires matching UUIDs on both nodes.
-        $idMirrorOk = if ($ForReveal) {
-            ($row.ThreadId -ieq $ThreadId -and $selectedRow.ThreadId -ieq $ThreadId)
-        } else {
-            ((!$row.ThreadId) -or ($row.ThreadId -ieq $ThreadId))
-        }
+        # OpenAI.Codex Desktop UIA does not expose thread UUIDs on sidebar rows and can render an offscreen unselected mirror DOM node.
+        # Accept an unbound hidden mirror when visible selection is proven, both rows have exact non-truncated full titles matching a globally unique index entry, and not during reveal scrolling.
+        $idBound = ($row.ThreadId -ieq $ThreadId -and $selectedRow.ThreadId -ieq $ThreadId)
+        $noUuidConflict = (!$row.ThreadId -or $row.ThreadId -ieq $ThreadId) -and (!$selectedRow.ThreadId -or $selectedRow.ThreadId -ieq $ThreadId)
         $isSafeHiddenMirror = !$row.Visible -and !$row.Selected -and !$row.Conflict -and
-            $idMirrorOk -and
+            $noUuidConflict -and
+            (!$ForReveal -or $idBound) -and
             ($null -ne $TitlesById) -and
-            (Test-CodexThreadTitleUniqueInIndex $ThreadId $ExpectedTitle $row.Title $TitlesById) -and
-            [string]::Equals((Get-CcExactTitle $row.Title), $selExact, [StringComparison]::Ordinal)
+            [string]::Equals($selExact, $full, [StringComparison]::Ordinal) -and
+            [string]::Equals((Get-CcExactTitle $row.Title), $full, [StringComparison]::Ordinal) -and
+            (Test-CodexThreadTitleUniqueInIndex $ThreadId $ExpectedTitle $row.Title $TitlesById)
         if (-not $isSafeHiddenMirror) { return '' }
     }
     if ($selectedMatchCount -ne 1) { return '' }
@@ -1398,7 +1431,15 @@ function Resolve-CcSidebarSelection {
     return ''
 }
 
-function Get-CcActiveSidebarKey($Root,[string]$Title,[string]$ThreadId,[hashtable]$TitlesById,$State) {
+function Get-CcObservedSidebarThread([object[]]$Rows,[string]$Expected) {
+    $chosen=@($Rows | Where-Object { $_.Selected })
+    if ($chosen.Count -ne 1 -or !$chosen[0].Visible -or $chosen[0].Conflict -or
+        !(Test-CcThreadId $chosen[0].ThreadId) -or $chosen[0].ThreadId -ine $Expected) { return '' }
+    return [string]$chosen[0].ThreadId
+}
+
+function Get-CcActiveSidebarKey($Root,[string]$Title,[string]$ThreadId,[hashtable]$TitlesById,$State,[switch]$RequireThreadId) {
+    $State.ObservedThreadId=''
     # Read only navigation controls, never infer selection from a transcript or an arbitrary title.
     $scope = [System.Windows.Automation.TreeScope]::Descendants
     $cond = [System.Windows.Automation.PropertyCondition]::new(
@@ -1419,6 +1460,14 @@ function Get-CcActiveSidebarKey($Root,[string]$Title,[string]$ThreadId,[hashtabl
         $sid = Resolve-CcUiThreadIdState @([string]$el.Current.AutomationId)
         $rows.Add([pscustomobject]@{ Title=[string]$el.Current.Name; RuntimeId=($el.GetRuntimeId() -join '.')
             Visible=(!$el.Current.IsOffscreen); Selected=$selected; ThreadId=$sid.ThreadId; Conflict=($sid.Status -eq 'CONFLICT') })
+    }
+    $chosenSel = @($rows.ToArray() | Where-Object { $_.Selected })
+    if ($chosenSel.Count -eq 1 -and !$chosenSel[0].Conflict -and (Test-CcThreadId $chosenSel[0].ThreadId)) {
+        $State.ObservedThreadId = [string]$chosenSel[0].ThreadId
+    }
+    if ($RequireThreadId) {
+        $State.ObservedThreadId=Get-CcObservedSidebarThread $rows.ToArray() $ThreadId
+        if (!$State.ObservedThreadId) { return '' }
     }
     $reveal = {
         param($rid)
@@ -1654,12 +1703,12 @@ function Invoke-CodexDesktopUiContinueWithRetry {
             $preChk = Test-RolloutShowsNewResumedTurn -PreTask $Task -PostState $st -RestartCompletedAtUtc $RestartCompletedAtUtc
             if ($preChk.Verified) {
                 return [pscustomobject]@{
-                    InvokedOk    = $true
+                    InvokedOk    = $false
                     Verified     = $true
                     AttemptsUsed = ($attempt - 1)
                     NewTurnId    = [string]$preChk.NewTurnId
-                    ReasonCode   = 'OK'
-                    Detail       = "Codex Desktop UI natively started new turn $($preChk.NewTurnId) with zero CLI lock."
+                    ReasonCode   = 'DESKTOP_EXTERNAL_TURN'
+                    Detail       = 'External advance before submission.'
                 }
             }
             if (!(Test-CcSameOpenTurn $Task $st)) {
@@ -1846,6 +1895,36 @@ function Get-CcDesktopInputSample {
     return [pscustomobject]@{InputTick=-1L; ForegroundPid=0; CursorPid=0}
 }
 
+function Get-CcBatchState($Launch,$Initial,[int]$RootPid,[datetime]$Created,[IntPtr]$Root,[IntPtr]$Render,[bool]$Subsequent) {
+    if ($null -ne $Launch -and ($Launch.RootPid -ne $RootPid -or $Launch.CreatedUtc -ne $Created)) { throw 'DESKTOP_IDENTITY_CHANGED' }
+    $hasShared=$null -ne $Launch -and $Launch.PSObject.Properties['BatchGuard'] -and $Launch.BatchGuard -is [hashtable]
+    if ($Subsequent) {
+        if (!$hasShared -or !$Launch.BatchGuard.ContainsKey('State')) { throw 'DESKTOP_BATCH_CONTEXT_MISSING' }
+        $s=$Launch.BatchGuard.State
+        if ($s.RootPid -ne $RootPid -or $s.RootCreated -ne $Created -or $s.RootHwnd -ne $Root -or
+            $s.RenderHwnd -ne $Render -or $s.ScopedInputTick -ne $s.BaselineInputTick -or $s.Sidebar.Changed) {
+            throw 'DESKTOP_BATCH_CONTEXT_CHANGED'
+        }
+        return $s
+    }
+    if ($hasShared -and $Launch.BatchGuard.ContainsKey('State')) { throw 'DESKTOP_BATCH_ALREADY_STARTED' }
+    $tick=[long]$Initial.InputTick
+    $s=@{RootPid=$RootPid;RootCreated=$Created;RootHwnd=$Root;RenderHwnd=$Render
+        BaselineInputTick=$tick;LastRawInputTick=$tick;ScopedInputTick=$tick
+        LastForeground=[int]$Initial.ForegroundPid;LastCursor=[int]$Initial.CursorPid
+        Sidebar=@{PinnedRow='';RevealTried=$false;Changed=$false;CanReveal=$true}
+        DeepLinkVerified=$false;LastEditEl=$null;LastSendBtnEl=$null
+        LastVerifiedTitle='';LastSelectionKey=''
+        PriorTitles=[Collections.Generic.List[string]]::new()
+        PriorSelectionKeys=[Collections.Generic.List[string]]::new()}
+    if ($hasShared) { $Launch.BatchGuard.State=$s }
+    return $s
+}
+
+function Test-CcNavigationWindow([bool]$Completed,[datetime]$RequestUtc,[datetime]$NowUtc) {
+    return ($Completed -and $NowUtc -ge $RequestUtc -and ($NowUtc-$RequestUtc).TotalSeconds -le 30)
+}
+
 function Invoke-LiveCodexDesktopUiResume {
     param(
         [Parameter(Mandatory = $true)]$Task,
@@ -1888,7 +1967,7 @@ function Invoke-LiveCodexDesktopUiResume {
             if ($wins.Count -eq 1) {
                 $candRoot = [IntPtr]$wins[0]
                 if ([CcCodexDesktopUi.Win32]::IsIconic($candRoot)) {
-                    if ($RestoreWindowIfMinimized) {
+                    if ($RestoreWindowIfMinimized -and !$NavigateWithinWindow) {
                         [void][CcCodexDesktopUi.Win32]::ShowWindow($candRoot, 9) # SW_RESTORE
                         Start-Sleep -Milliseconds 400
                     } else {
@@ -1925,7 +2004,14 @@ function Invoke-LiveCodexDesktopUiResume {
     $zhSendBtn     = -join @([char]0x53D1, [char]0x9001)
     $zhChatToolbar = -join @([char]0x804A, [char]0x5929, [char]0x5DE5, [char]0x5177, [char]0x680F)
 
+    try { $stateBox=Get-CcBatchState $DesktopLaunch $initial $rPid $rootCreated $rootHwnd $renderHwnd ([bool]$NavigateWithinWindow) }
+    catch { return [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_IDENTITY_CHANGED';Detail='Lost batch identity.'} }
+    $readScopedInput = {
+        return Update-CcInputGuard -State $stateBox -Sample (Get-CcDesktopInputSample)
+    }
     $inWindowNavDispatched = $false
+    $navCompleted=$false
+    $navRequested=[datetime]::MinValue
     if ($NavigateWithinWindow) {
         if ($null -eq $DesktopLaunch -or [int]$DesktopLaunch.RootPid -ne $rPid -or [datetime]$DesktopLaunch.CreatedUtc -ne $rootCreated) {
             return [pscustomobject]@{ InvokedOk=$false; ReasonCode='DESKTOP_IDENTITY_CHANGED'; Detail='Root desktop identity changed before multi-task navigation.' }
@@ -1934,13 +2020,70 @@ function Invoke-LiveCodexDesktopUiResume {
         if (-not (Test-Path -LiteralPath $aliasPath -PathType Leaf)) {
             return [pscustomobject]@{ InvokedOk=$false; ReasonCode='DESKTOP_UI_UNAVAILABLE'; Detail='chatgpt-desktop.exe alias unavailable for multi-task navigation.' }
         }
-        Start-Process -FilePath $aliasPath -ArgumentList @('--single-argument', ('codex://threads/' + $threadId))
+        # No navigation after a change of window, input, original turn or prior draft.
+        if (!(Test-CcSameOpenTurn $Task (Get-CodexRolloutLifecycleState $Task.RolloutPath)) -or
+            (Test-CcLiveCliConflict @($Task)) -or
+            !(Test-CcRootCmdMatchesThreadDeepLink $rootCmdLine $DesktopLaunch.ThreadId)) {
+            return [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_RECHECK_FAILED';Detail='Navigation preflight failed.'}
+        }
+        $prevTitle = [string]$stateBox.LastVerifiedTitle
+        $prevSelKey = [string]$stateBox.LastSelectionKey
+        if ([string]::IsNullOrWhiteSpace($prevTitle) -or [string]::IsNullOrWhiteSpace($prevSelKey)) {
+            return [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_BATCH_CONTEXT_MISSING';Detail='Prior task identity missing before navigation.'}
+        }
+        foreach ($seenT in $stateBox.PriorTitles) {
+            if ((Test-DesktopThreadTitleMatches -ExpectedTitle $seenT -ActualTitle $expectedTitle) -or
+                (Test-DesktopThreadTitleMatches -ExpectedTitle $expectedTitle -ActualTitle $seenT)) {
+                return [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_TITLE_AMBIGUOUS';Detail='Multi-task batch target title collides with an earlier task in this batch.'}
+            }
+        }
+        $prevDraftCleared = $false
+        try {
+            $prev=$stateBox.LastEditEl
+            if ($null -ne $prev -and (-not $prev.Current.IsOffscreen)) {
+                $vpPrev=$prev.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                if (([string]$vpPrev.Current.Value).TrimEnd([char]13,[char]10) -ceq '') { $prevDraftCleared = $true }
+            }
+        } catch {}
+        if (-not $prevDraftCleared) {
+            try {
+                [CcCodexDesktopUi.Win32]::WakeChromiumAccessibility($renderHwnd)
+                $liveRoot = [System.Windows.Automation.AutomationElement]::FromHandle($renderHwnd)
+                if ($null -ne $liveRoot) {
+                    $liveEdits = $liveRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)))
+                    $pmList = [Collections.Generic.List[object]]::new()
+                    for ($ei = 0; $ei -lt $liveEdits.Count; $ei++) {
+                        $ce = $liveEdits.Item($ei)
+                        if ([string]$ce.Current.ClassName -match '\bProseMirror\b') { $pmList.Add($ce) }
+                    }
+                    if ($pmList.Count -eq 1 -and (-not $pmList[0].Current.IsOffscreen)) {
+                        $vpLive = $pmList[0].GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                        if (([string]$vpLive.Current.Value).TrimEnd([char]13,[char]10) -ceq '') { $prevDraftCleared = $true }
+                    }
+                }
+            } catch { $prevDraftCleared = $false }
+        }
+        if (-not $prevDraftCleared) { return [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_DRAFT_UNPROVEN';Detail='Original composer did not clear.'} }
+        if ((& $readScopedInput) -ne $stateBox.BaselineInputTick) {
+            return [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_LAUNCH_OR_INPUT_CHANGED';Detail='Input changed before navigation.'}
+        }
+        $stateBox.Sidebar=@{PinnedRow='';RevealTried=$false;Changed=$false;CanReveal=$false}
+        $stateBox.LastEditEl=$null
+        $stateBox.LastSendBtnEl=$null
+        $navRequested=[datetime]::UtcNow
+        Start-Process -FilePath $aliasPath -ArgumentList @('--single-argument', ('codex://threads/' + $threadId)) -ErrorAction Stop
         $inWindowNavDispatched = $true
-        $navDeadline = (Get-Date).AddSeconds(10)
-        while ((Get-Date) -lt $navDeadline) {
+        $navClock=[Diagnostics.Stopwatch]::StartNew()
+        while ($navClock.Elapsed.TotalSeconds -lt 10) {
             Start-Sleep -Milliseconds 500
             $curWins = [CcCodexDesktopUi.Win32]::GetTopChromeWindowsForPid($rPid).ToArray()
-            if ($curWins.Length -ne 1 -or $curWins[0] -ne $rootHwnd -or [CcCodexDesktopUi.Win32]::IsIconic($rootHwnd)) { break }
+            if ($curWins.Length -ne 1 -or $curWins[0] -ne $rootHwnd -or [CcCodexDesktopUi.Win32]::IsIconic($rootHwnd) -or
+                [CcCodexDesktopUi.Win32]::FindRenderWidgetHwnd($rootHwnd) -ne $renderHwnd) {
+                return [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_IDENTITY_CHANGED';Detail='Window changed during navigation.'}
+            }
+            if ((& $readScopedInput) -ne $stateBox.BaselineInputTick) {
+                return [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_LAUNCH_OR_INPUT_CHANGED';Detail='Input during navigation.'}
+            }
             [CcCodexDesktopUi.Win32]::WakeChromiumAccessibility($renderHwnd)
             $navEl = [System.Windows.Automation.AutomationElement]::FromHandle($renderHwnd)
             if ($null -ne $navEl) {
@@ -1950,41 +2093,24 @@ function Invoke-LiveCodexDesktopUiResume {
                 }
                 if ($null -ne $navTb) {
                     $navBtn = $navTb.FindFirst([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
-                    if ($null -ne $navBtn -and (Test-DesktopThreadTitleMatches -ExpectedTitle $expectedTitle -ActualTitle ([string]$navBtn.Current.Name))) {
-                        break
+                    if ($null -ne $navBtn) {
+                        $navBtnName = [string]$navBtn.Current.Name
+                        if ((Test-DesktopThreadTitleMatches -ExpectedTitle $expectedTitle -ActualTitle $navBtnName) -and
+                            !(Test-DesktopThreadTitleMatches -ExpectedTitle $stateBox.LastVerifiedTitle -ActualTitle $navBtnName)) {
+                            $navCompleted=$navClock.Elapsed.TotalSeconds -lt 10
+                            break
+                        }
                     }
                 }
             }
         }
-        [CcCodexDesktopUi.Win32]::WakeChromiumAccessibility($renderHwnd)
+        if (!$navCompleted) {
+            return [pscustomobject]@{InvokedOk=$false;ReasonCode='DESKTOP_NAVIGATION_TIMEOUT';Detail='Navigation not confirmed. Batch stopped.'}
+        }
     }
 
-    $deepLinkVerified = Test-CcEffectiveThreadNavVerified `
-        -RootCommandLine $rootCmdLine `
-        -ThreadId $threadId `
-        -DesktopLaunch $DesktopLaunch `
-        -NavigateWithinWindow:$NavigateWithinWindow `
-        -InWindowNavDispatched:$inWindowNavDispatched
-
-    $baselineInputTick = [long]$initial.InputTick
-    $stateBox = @{
-        RenderHwnd        = $renderHwnd
-        DeepLinkVerified  = $deepLinkVerified
-        RootPid           = $rPid
-        RootCreated       = $rootCreated
-        BaselineInputTick = $baselineInputTick
-        LastRawInputTick  = $baselineInputTick
-        ScopedInputTick   = $baselineInputTick
-        LastForeground    = if ($initial.PSObject.Properties['ForegroundPid']) { [int]$initial.ForegroundPid } else { 0 }
-        LastCursor        = if ($initial.PSObject.Properties['CursorPid']) { [int]$initial.CursorPid } else { 0 }
-        Sidebar           = @{PinnedRow='';RevealTried=$false;Changed=$false;CanReveal=$true}
-        LastEditEl        = $null
-        LastSendBtnEl     = $null
-    }
-
-    $readScopedInput = {
-        return Update-CcInputGuard -State $stateBox -Sample (Get-CcDesktopInputSample)
-    }
+    $stateBox.DeepLinkVerified = !$NavigateWithinWindow -and
+        (Test-CcEffectiveThreadNavVerified -RootCommandLine $rootCmdLine -ThreadId $threadId -DesktopLaunch $DesktopLaunch)
 
     $titleUniqueFn = Get-Command Test-CodexThreadTitleUniqueInIndex -CommandType Function
     $checkSendCompat = Get-Command Test-CcSendControlCompatible -CommandType Function
@@ -1992,6 +2118,9 @@ function Invoke-LiveCodexDesktopUiResume {
 
     $snapshotProvider = {
         try {
+            if ($NavigateWithinWindow -and !(Test-CcNavigationWindow $navCompleted $navRequested ([datetime]::UtcNow))) {
+                return [pscustomobject]@{ InputChanged=$true }
+            }
             $rHwnd = [IntPtr]$stateBox.RenderHwnd
             $currentWindows = [CcCodexDesktopUi.Win32]::GetTopChromeWindowsForPid([int]$stateBox.RootPid).ToArray()
             if ($currentWindows.Length -ne 1 -or $currentWindows[0] -ne $rootHwnd -or
@@ -2110,9 +2239,10 @@ function Invoke-LiveCodexDesktopUiResume {
             $indexAvailable = $false
             $inputSample = & $readScopedInput
             $inputChanged = $inputSample -lt 0 -or $inputSample -ne $stateBox.BaselineInputTick
-            if (!$inputChanged -and $uiThreadState -ceq 'NONE' -and $stateBox.DeepLinkVerified -and $uiTitle) {
-                $launchTid = if ($NavigateWithinWindow -and $null -ne $DesktopLaunch -and $DesktopLaunch.PSObject.Properties['ThreadId']) { [string]$DesktopLaunch.ThreadId } else { $threadId }
-                $launchMaxAge = if ($NavigateWithinWindow) { 240 } else { 120 }
+            $deepLinkVerified=[bool]$stateBox.DeepLinkVerified
+            if (!$inputChanged -and $uiThreadState -ceq 'NONE' -and ($deepLinkVerified -or $NavigateWithinWindow) -and $uiTitle) {
+                $launchTid=if ($NavigateWithinWindow) { $DesktopLaunch.ThreadId } else { $threadId }
+                $launchMaxAge=if ($NavigateWithinWindow) { 600 } else { 120 }
                 $launchStable = Test-CcLaunchContinuity $DesktopLaunch $launchTid $stateBox.RootPid $stateBox.RootCreated $inputSample ([datetime]::UtcNow) -MaxAgeSec $launchMaxAge
                 if ($launchStable) {
                     $titlesNow = Get-CodexSessionIndexLatestTitles -CodexHome $codexHome
@@ -2122,7 +2252,22 @@ function Invoke-LiveCodexDesktopUiResume {
                     if ($titleUnique) {
                         $stateBox.Sidebar.CanReveal = !$isLocked -and $compCount -eq 1 -and $compText -ceq '' -and $compEnabled -and !$compReadOnly
                         $selected = Get-CcActiveSidebarKey $rootEl $expectedTitle $threadId $titlesNow $stateBox.Sidebar
-                        if ($selected) { $selectionKey = "$($stateBox.RootPid)|$rHwnd|$selected" }
+                        if ($selected) {
+                            $candSelKey = "$($stateBox.RootPid)|$rHwnd|$selected"
+                            if ($NavigateWithinWindow) {
+                                $allowShift = ($stateBox.PriorSelectionKeys -notcontains $candSelKey)
+                                # Prefer any UIA UUID if exposed; otherwise require strict index uniqueness + distinct toolbar title & distinct sidebar SelectionKey.
+                                $deepLinkVerified = Test-CcEffectiveThreadNavVerified $rootCmdLine $threadId $DesktopLaunch `
+                                    -NavigateWithinWindow -InWindowNavDispatched:$inWindowNavDispatched -ObservedThreadId $stateBox.Sidebar.ObservedThreadId -NavigationCompleted:$navCompleted `
+                                    -AllowTitleAndSelectionShift:$allowShift `
+                                    -PreviousTitle $stateBox.LastVerifiedTitle -CurrentTitle $expectedTitle `
+                                    -PreviousSelectionKey $stateBox.LastSelectionKey -CurrentSelectionKey $candSelKey `
+                                    -TitleUniqueInIndex:$titleUnique
+                                if ($deepLinkVerified) { $selectionKey = $candSelKey }
+                            } else {
+                                $selectionKey = $candSelKey
+                            }
+                        }
                     }
                     if ((& $readScopedInput) -ne $inputSample) { $launchStable=$false; $inputChanged=$true }
                 }
@@ -2133,7 +2278,7 @@ function Invoke-LiveCodexDesktopUiResume {
                 ComposerId          = $editorRid
                 ThreadId            = $verifiedTid
                 UiThreadState       = $uiThreadState
-                DeepLinkVerified    = [bool]$stateBox.DeepLinkVerified
+                DeepLinkVerified    = [bool]$deepLinkVerified
                 IndexAvailable      = $indexAvailable
                 TitleUniqueInIndex  = [bool]$titleUnique
                 SelectionKey        = $selectionKey
@@ -2209,7 +2354,19 @@ function Invoke-LiveCodexDesktopUiResume {
         if ($vp.Current.IsReadOnly -or ([string]$vp.Current.Value).TrimEnd([char]13,[char]10) -cne $text -or
             !$sb.Current.IsEnabled -or $sb.Current.IsOffscreen) { throw 'DRAFT_OR_SEND_CHANGED' }
         if ((& $readScopedInput) -ne $stateBox.BaselineInputTick) { throw 'INPUT_CHANGED' }
+        if ($NavigateWithinWindow -and !(Test-CcNavigationWindow $navCompleted $navRequested ([datetime]::UtcNow))) { throw 'NAVIGATION_EXPIRED' }
         $ip.Invoke()
+        $stateBox.LastVerifiedTitle = $expectedTitle
+        if ($stateBox.PriorTitles -notcontains $expectedTitle) {
+            [void]$stateBox.PriorTitles.Add($expectedTitle)
+        }
+        $sentSelKey = if ($check.PSObject.Properties['SelectionKey'] -and $check.SelectionKey) { [string]$check.SelectionKey } else { '' }
+        if ($sentSelKey) {
+            $stateBox.LastSelectionKey = $sentSelKey
+            if ($stateBox.PriorSelectionKeys -notcontains $sentSelKey) {
+                [void]$stateBox.PriorSelectionKeys.Add($sentSelKey)
+            }
+        }
     }
 
     # Give codex://threads/<id> a short initial moment to begin navigating before first poll
@@ -2474,6 +2631,7 @@ function Invoke-LiveCodexResumeExecutor {
         $proc = Start-Process -FilePath $spec.FilePath -ArgumentList $spec.Arguments -WorkingDirectory $spec.WorkingDirectory -WindowStyle Normal -PassThru -ErrorAction Stop
         if ($null -eq $proc) { throw 'CLI_DIALOG_START_UNVERIFIED' }
         try {
+            Save-CcCliOwner $proc $Task.ThreadId 'INTERACTIVE_RESUME' (Join-Path $PSScriptRoot 'cc-codex-cli.owner')
             $waitRes = Wait-CodexInteractiveCliTurnStart -Task $Task -RestartCompletedAtUtc $launchFloor `
                 -RolloutStateProvider { param($p) Get-CodexRolloutLifecycleState -FilePath $p } `
                 -ProcessExitChecker { $proc.HasExited } -TimeoutSec ([Math]::Max(45,$VerifyStartTimeoutSec)) -PollIntervalMs 500
@@ -2499,7 +2657,8 @@ function Invoke-LiveCodexResumeExecutor {
         $WriterState.Pending=$true
         if (!$child.Start()) { $WriterState.Pending=$false; throw 'EXEC_START_FAILED' }
         $started=$true
-        # Discard both byte streams asynchronously, never echo or retain CLI output.
+        Save-CcCliOwner $child $Task.ThreadId 'EXEC_RESUME' (Join-Path $PSScriptRoot 'cc-codex-cli.owner')
+        # Discard both streams asynchronously without retaining CLI output.
         $stdout = $child.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         $stderr = $child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $bytes = [Text.Encoding]::UTF8.GetBytes($PromptText)
@@ -2529,13 +2688,16 @@ if ($InteractiveCli -and (!$ResumeTasks -or $ContinuationMode -cne 'ExecResume' 
 $standaloneMutex=$null
 try {
 if ($ResumeTasks) {
-    . (Join-Path $PSScriptRoot 'cc-codex-config.ps1')
+    # Library loaded in script scope before the LoadFunctionsOnly return.
     $standaloneMutex=Enter-CcSwitchMutex
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'cc-codex-auto-switch.latch.json')) { throw 'ACTIVE_LATCH' }
 }
 $nowUtc = (Get-Date).ToUniversalTime()
 $found = Find-InterruptedCodexDesktopTasks -SessionsRoot $SessionsRoot -LookbackMinutes $LookbackMinutes -IncludeAbortedTasks:$IncludeAbortedTasks -ReferenceNowUtc $nowUtc
 if ($found.Status -cne 'OK') { throw 'INCOMPLETE_SCAN' }
+if ($ResumeTasks -and $ContinuationMode -ceq 'DesktopUiResume' -and @($found.UnfinishedTasks).Count -gt 1) {
+    throw 'DESKTOP_BATCH_REQUIRES_VERIFIED_RELAUNCH'
+}
 if ($ResumeTasks -and $ContinuationMode -ceq 'ExecResume') {
     if (@($found.UnfinishedTasks).Count -ne 1) { throw 'CLI_REQUIRES_ONE_TARGET' }
     if (Test-CcLiveCliConflict $found.UnfinishedTasks) { throw 'CLI_DIALOG_CONFLICT_ACTIVE' }
@@ -2550,7 +2712,6 @@ $waitFlag    = [bool]$WaitForCompletion
 $verifySec   = [int]$VerifyStartTimeoutSec
 $restoreWin  = [bool]$RestoreWindowIfMinimized
 
-$seqStandalone = @{ Index = 0 }
 $result = Invoke-CodexTaskContinuationCore `
     -PreRestartTasks $found.UnfinishedTasks `
     -RestartCompletedAtUtc $nowUtc `
@@ -2563,9 +2724,7 @@ $result = Invoke-CodexTaskContinuationCore `
     -RolloutStateProvider ({ param($p) & $liveStateFn -FilePath $p }.GetNewClosure()) `
     -ResumeExecutor ({
         param($t, $m, $pr)
-        $isSub = ($seqStandalone.Index -gt 0)
-        $seqStandalone.Index++
-        & $liveExecFn -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $nowUtc -WaitForCompletion:$waitFlag -VerifyStartTimeoutSec $verifySec -RestoreWindowIfMinimized:$restoreWin -NavigateWithinWindow:$isSub -InteractiveCli:$manualCli
+        & $liveExecFn -Task $t -Mode $m -PromptText $pr -RestartCompletedAtUtc $nowUtc -WaitForCompletion:$waitFlag -VerifyStartTimeoutSec $verifySec -RestoreWindowIfMinimized:$restoreWin -InteractiveCli:$manualCli
     }.GetNewClosure())
 
 $result

@@ -36,6 +36,23 @@ function ConvertFrom-CodePoints {
     return (-join ($Codes | ForEach-Object { [char]$_ }))
 }
 
+function Get-CcWatcherHealth([bool]$Alive,[string]$State,[string]$Updated,[string]$Note,[bool]$Heartbeat,[datetime]$NowUtc) {
+    if (!$Alive) {
+        if ($State -ceq 'RUNNING') { return 'EXITED' }
+        if ($State -ceq 'FAILED') { return 'FAILED' }
+        return 'STOPPED'
+    }
+    if ($State -cne 'RUNNING') { return 'STOPPING' }
+    if (!$Heartbeat) { return 'LEGACY' }
+    try { $age=($NowUtc-[datetime]::ParseExact($Updated,'o',[cultureinfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()).TotalSeconds }
+    catch { return 'STALE' }
+    if ($age -lt -5) { return 'STALE' }
+    if ($Note -ceq 'PIPELINE_ACTIVE' -and $age -le 1200) { return 'BUSY' }
+    if ($age -gt 60) { return 'STALE' }
+    if ($Note -like 'CONFIG_INVALID*') { return 'SUSPENDED' }
+    return 'RUNNING'
+}
+
 function Get-CcWatcherRuntimeState {
     param(
         [Parameter(Mandatory = $true)][string]$StatusFilePath
@@ -52,12 +69,20 @@ function Get-CcWatcherRuntimeState {
         $upd  = if ($o.PSObject.Properties['UpdatedAtUtc']) { [string]$o.UpdatedAtUtc } else { '' }
         $started = [string]$o.StartedAtUtc
         $process = if ($wPid -gt 0) { Get-Process -Id $wPid -ErrorAction SilentlyContinue }
-        $alive = ($null -ne $process -and $process.StartTime.ToUniversalTime().ToString('o') -ceq $started)
+        $alive = $false
+        if ($null -ne $process) {
+            try { $alive=($process.ProcessName -ieq 'powershell' -and $process.StartTime.ToUniversalTime().ToString('o') -ceq $started) }
+            finally { $process.Dispose() }
+        }
+        $health=Get-CcWatcherHealth $alive $st $upd $note ([bool]($o.PSObject.Properties['HeartbeatVersion'] -and $o.HeartbeatVersion -eq 1)) ([datetime]::UtcNow)
+        if ($health -ceq 'EXITED') { $note='Instance exited. Verify safety state before restarting.' }
+        if ($health -ceq 'STALE') { $note='Heartbeat expired. Instance still exists.' }
+        if ($health -ceq 'LEGACY') { $note='Loaded before heartbeat update.' }
         return [pscustomobject]@{
-            IsRunning    = ($alive -and $st -ceq 'RUNNING')
+            IsRunning    = $alive
             Pid          = $wPid
             StartedAtUtc = $started
-            State        = if ($alive -and $st -ceq 'RUNNING') { 'RUNNING' } else { 'STOPPED' }
+            State        = $health
             LastNote     = $note
             TriggerCount = $cnt
             UpdatedAtUtc = $upd
@@ -116,7 +141,7 @@ function Stop-CcRealtimeWatcherGracefully {
         [int]$WaitMs = 4000
     )
     $st = Get-CcWatcherRuntimeState -StatusFilePath $StatusFilePath
-    if (-not $st.IsRunning) { return ($st.State -ceq 'STOPPED') }
+    if (-not $st.IsRunning) { return ($st.State -cin @('STOPPED','EXITED','FAILED')) }
     Write-CcAtomicText $StopFilePath $st.StartedAtUtc
     $deadline = (Get-Date).AddMilliseconds($WaitMs)
     while ((Get-Date) -lt $deadline) {
@@ -182,98 +207,86 @@ function Assert-CcOwnedTask($Task,[string]$Name,[string]$Exe,[string]$Arguments,
     }
 }
 
-function Get-CcBlockingCodexCliProcesses {
-    param(
-        [AllowEmptyCollection()][object[]]$Processes = $null,
-        [int]$CurrentPid = $PID,
-        [int]$CurrentSessionId = -1
-    )
-    $curSess = if ($CurrentSessionId -ge 0) { $CurrentSessionId } else { [Diagnostics.Process]::GetCurrentProcess().SessionId }
-    $source = if ($null -ne $Processes) {
-        @($Processes)
-    } else {
-        @(Get-CimInstance -ClassName Win32_Process -Filter "Name='codex.exe'" -ErrorAction SilentlyContinue)
+function Resolve-CcManagedCliTarget {
+    param($Owner,[object[]]$Processes,[string]$ExpectedPath,[int]$CurrentSessionId)
+    if (!$Owner -or $Owner.ProcessId -le 0 -or $Owner.ProcessId -eq $PID -or
+        $Owner.SessionId -ne $CurrentSessionId -or $CurrentSessionId -lt 0 -or
+        !$ExpectedPath -or [IO.Path]::GetFileName($ExpectedPath) -ine 'codex.exe') { return }
+    $matchesPid=@($Processes | Where-Object {$_ -and $_.PSObject.Properties['ProcessId'] -and $_.ProcessId -eq $Owner.ProcessId})
+    if ($matchesPid.Count -ne 1) { return }
+    $p=$matchesPid[0]
+    foreach ($field in @('Name','SessionId','CreationDate','ExecutablePath','CommandLine')) {
+        if (!$p.PSObject.Properties[$field] -or $null -eq $p.$field) { return }
     }
-    $results = [Collections.Generic.List[object]]::new()
-    foreach ($p in $source) {
-        if ($null -eq $p -or -not $p.PSObject.Properties['Name']) { continue }
-        if ([string]$p.Name -ine 'codex.exe') { continue }
-        if (-not $p.PSObject.Properties['ProcessId'] -or $null -eq $p.ProcessId) { continue }
-        $procId = 0
-        try { $procId = [int]$p.ProcessId } catch { continue }
-        if ($procId -le 0 -or $procId -eq $CurrentPid) { continue }
-        if ($p.PSObject.Properties['SessionId'] -and $null -ne $p.SessionId) {
-            $pSess = -1
-            try { $pSess = [int]$p.SessionId } catch { continue }
-            if ($pSess -ne $curSess) { continue }
-        }
-        $cmd = if ($p.PSObject.Properties['CommandLine'] -and $null -ne $p.CommandLine) { [string]$p.CommandLine } else { '' }
-        if ([string]::IsNullOrWhiteSpace($cmd)) { continue }
-        if ($cmd -notmatch '\bresume\b' -or $cmd -match '\bapp-server\b') { continue }
-        $exe = if ($p.PSObject.Properties['ExecutablePath'] -and $null -ne $p.ExecutablePath) { [string]$p.ExecutablePath } else { '' }
-        if (-not [string]::IsNullOrWhiteSpace($exe) -and $exe -match '(?i)[\\/]app-server-daemon[\\/]') { continue }
-        $mode = if ($cmd -match '(?s)\bexec\b.*\bresume\b') { 'EXEC_RESUME' } else { 'INTERACTIVE_RESUME' }
-        $created = if ($p.PSObject.Properties['CreationDate']) { $p.CreationDate } else { $null }
-        $results.Add([pscustomobject]@{
-            ProcessId    = $procId
-            Mode         = $mode
-            CreationDate = $created
-            SessionId    = $curSess
-        })
+    if ($p.Name -ine 'codex.exe' -or $p.SessionId -ne $CurrentSessionId -or
+        $p.CreationDate -isnot [datetime] -or $p.ExecutablePath -ine $ExpectedPath) { return }
+    # WMI may truncate 100 ns ticks to microseconds. Do not accept a tolerance window.
+    $ticks=[long]$Owner.Ticks
+    $seen=$p.CreationDate.ToUniversalTime().Ticks
+    if ($seen -ne $ticks -and $seen -ne ($ticks-($ticks%10))) { return }
+    $exe=[regex]::Escape($ExpectedPath)
+    $head='^(?:"'+$exe+'"|'+$exe+'|"?codex\.exe"?)\s+-a never -s read-only '
+    $uuid='([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})'
+    $tail=if ($Owner.Mode -ceq 'EXEC_RESUME') {
+        'exec resume --skip-git-repo-check '+$uuid+' -\z'
+    } elseif ($Owner.Mode -ceq 'INTERACTIVE_RESUME') {
+        'resume --no-daemon '+$uuid+' [^\x00\r\n]+\z'
+    } else { return }
+    if ([string]$p.CommandLine -notmatch ($head+$tail)) { return }
+    $thread=$Matches[1]
+    $key=Get-CcCliOwnerKey $Owner.ProcessId $ticks $CurrentSessionId $Owner.Mode $thread
+    if (![string]::Equals($key,[string]$Owner.Key,[StringComparison]::Ordinal)) { return }
+    return [pscustomobject]@{ProcessId=$Owner.ProcessId;Ticks=$ticks;SessionId=$CurrentSessionId
+        Mode=$Owner.Mode;Path=$ExpectedPath;Key=$key}
+}
+
+function Get-CcManagedCliTarget {
+    $owner=Read-CcCliOwner (Join-Path $PSScriptRoot 'cc-codex-cli.owner')
+    if (!$owner) { return }
+    $pkgs=@(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop)
+    if ($pkgs.Count -ne 1 -or !$pkgs[0].InstallLocation) { throw 'CLI_PACKAGE_UNPROVEN' }
+    $expected=Join-Path $pkgs[0].InstallLocation 'app\resources\codex.exe'
+    $session=[Diagnostics.Process]::GetCurrentProcess().SessionId
+    $rows=@(Get-CimInstance -ClassName Win32_Process -Filter ("Name='codex.exe' AND ProcessId="+[int]$owner.ProcessId) -Property Name,ProcessId,SessionId,CreationDate,ExecutablePath,CommandLine -ErrorAction Stop)
+    return Resolve-CcManagedCliTarget $owner $rows $expected $session
+}
+
+function Assert-CcSameCliTarget($Confirmed,$Fresh) {
+    if (!$Confirmed -or !$Fresh -or $Confirmed -is [array] -or $Fresh -is [array]) { throw 'CLI_TARGET_CHANGED' }
+    foreach ($field in @('ProcessId','Ticks','SessionId','Path','Mode','Key')) {
+        if (!$Confirmed.PSObject.Properties[$field] -or !$Fresh.PSObject.Properties[$field] -or
+            $null -eq $Confirmed.$field -or $Confirmed.$field -cne $Fresh.$field) { throw 'CLI_TARGET_CHANGED' }
     }
-    return $results.ToArray()
+}
+
+function Invoke-CcConfirmedCliStop($Confirmed,[scriptblock]$ReadTarget,[scriptblock]$StopPinned) {
+    $fresh=& $ReadTarget
+    Assert-CcSameCliTarget $Confirmed $fresh
+    $exited=& $StopPinned $Confirmed
+    if ($exited -isnot [bool] -or !$exited) { throw 'CLI_EXIT_UNVERIFIED' }
 }
 
 function Stop-CcBlockingCodexCliProcesses {
-    param(
-        [AllowEmptyCollection()][object[]]$Processes = $null,
-        [AllowNull()][scriptblock]$StopProcessAction = $null,
-        [int]$CurrentPid = $PID,
-        [int]$CurrentSessionId = -1
-    )
-    $curSess = if ($CurrentSessionId -ge 0) { $CurrentSessionId } else { [Diagnostics.Process]::GetCurrentProcess().SessionId }
-    $targets = @(Get-CcBlockingCodexCliProcesses -Processes $Processes -CurrentPid $CurrentPid -CurrentSessionId $curSess)
-    $stopped = [Collections.Generic.List[int]]::new()
-    $failed  = [Collections.Generic.List[int]]::new()
-    $skipped = 0
-    foreach ($t in $targets) {
-        if ($null -ne $StopProcessAction) {
+    param([Parameter(Mandatory=$true)]$Confirmed)
+    $mutex=Enter-CcSwitchMutex
+    try {
+        Invoke-CcConfirmedCliStop $Confirmed { Get-CcManagedCliTarget } {
+            param($target)
+            $proc=Get-Process -Id $target.ProcessId -ErrorAction Stop
             try {
-                & $StopProcessAction $t
-                $stopped.Add([int]$t.ProcessId)
-            } catch {
-                $failed.Add([int]$t.ProcessId)
-            }
-            continue
+                # Keep this exact process handle open until exit verification. Never kill by PID.
+                [void]$proc.Handle
+                if ($proc.HasExited -or $proc.Id -ne $target.ProcessId -or $proc.Id -eq $PID -or
+                    $proc.ProcessName -ine 'codex' -or $proc.Path -ine $target.Path -or
+                    $proc.SessionId -ne $target.SessionId -or $proc.StartTime.ToUniversalTime().Ticks -ne $target.Ticks) {
+                    throw 'CLI_TARGET_CHANGED'
+                }
+                Assert-CcSameCliTarget $target (Get-CcManagedCliTarget)
+                $proc.Kill()
+                return $proc.WaitForExit(5000)
+            } finally { $proc.Dispose() }
         }
-        $proc = Get-Process -Id ([int]$t.ProcessId) -ErrorAction SilentlyContinue
-        if ($null -eq $proc) {
-            $skipped++
-            continue
-        }
-        try {
-            $idOk = ($proc.Id -eq [int]$t.ProcessId) -and ($proc.ProcessName -ieq 'codex') -and ($proc.SessionId -eq $curSess)
-            if ($idOk -and $t.CreationDate -is [datetime]) {
-                $idOk = ([Math]::Abs(($proc.StartTime.ToUniversalTime() - $t.CreationDate.ToUniversalTime()).TotalMilliseconds) -le 10)
-            }
-            if (-not $idOk) {
-                $skipped++
-                continue
-            }
-            Stop-Process -Id ([int]$t.ProcessId) -Force -ErrorAction Stop
-            $stopped.Add([int]$t.ProcessId)
-        } catch {
-            $failed.Add([int]$t.ProcessId)
-        } finally {
-            $proc.Dispose()
-        }
-    }
-    return [pscustomobject]@{
-        FoundCount   = $targets.Count
-        StoppedPids  = $stopped.ToArray()
-        FailedPids   = $failed.ToArray()
-        SkippedCount = $skipped
-    }
+    } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
 }
 
 if ($LoadFunctionsOnly) {
@@ -315,7 +328,7 @@ $S_MODE_CLI = ConvertFrom-CodePoints @(0x540E,0x53F0,0x0020,0x0043,0x004C,0x0049
 $S_MODE_NONE   = ConvertFrom-CodePoints @(0x4EC5,0x5207,0x53F7,0x91CD,0x542F,0xFF08,0x4E0D,0x81EA,0x52A8,0x53D1,0x9001,0x63A5,0x7EED,0xFF09)
 $S_CHK_ABORT    = ConvertFrom-CodePoints @(0x540C,0x65F6,0x63A5,0x7EED,0x53EF,0x6062,0x590D,0x7684,0x5F02,0x5E38,0x4E2D,0x65AD,0x4EFB,0x52A1)
 $S_CHK_RESTORE  = ConvertFrom-CodePoints @(0x7A97,0x53E3,0x6700,0x5C0F,0x5316,0x65F6,0x81EA,0x52A8,0x6062,0x590D)
-$S_CHK_MULTI    = ConvertFrom-CodePoints @(0x540C,0x65F6,0x63A5,0x7EED,0x591A,0x4E2A,0x672A,0x5B8C,0x6210,0x4EFB,0x52A1)
+$S_CHK_MULTI    = ConvertFrom-CodePoints @(0x540C,0x65F6,0x63A5,0x7EED,0x540C,0x8D26,0x53F7,0x8FD1,0x671F,0x9650,0x989D,0x4EFB,0x52A1)
 $S_LBL_MAXTASKS = ConvertFrom-CodePoints @(0x6700,0x591A,0x63A5,0x7EED,0x6570,0xFF08,0x0031,0x002D,0x0035,0xFF09)
 $S_LBL_COOL     = ConvertFrom-CodePoints @(0x5B9E,0x65F6,0x76D1,0x542C,0x51B7,0x5374,0xFF08,0x79D2,0xFF0C,0x0033,0x0030,0x002D,0x0033,0x0036,0x0030,0x0030,0xFF09)
 $S_BTN_SAVE    = ConvertFrom-CodePoints @(0x4FDD,0x5B58,0x914D,0x7F6E)
@@ -331,7 +344,7 @@ $S_BTN_SSTART  = ConvertFrom-CodePoints @(0x542F,0x7528,0x0020,0x002F,0x0020,0x6
 $S_BTN_SSTOP   = ConvertFrom-CodePoints @(0x505C,0x7528,0x5B9A,0x65F6)
 
 $S_GRP_STATE   = ConvertFrom-CodePoints @(0x0034,0x002E,0x0020,0x5B89,0x5168,0x9501,0x5B58,0x4E0E,0x6700,0x8FD1,0x65E5,0x5FD7,0xFF08,0x81EA,0x52A8,0x8F6E,0x8F6C,0x0020,0x2264,0x0031,0x004D,0x0042,0xFF09)
-$S_BTN_STOPCLI = ConvertFrom-CodePoints @(0x5F3A,0x505C,0x0020,0x0043,0x004C,0x0049,0x0020,0x89E3,0x9501)
+$S_BTN_STOPCLI = ConvertFrom-CodePoints @(0x505C,0x6B62,0x6258,0x7BA1,0x0020,0x0043,0x004C,0x0049)
 $S_BTN_UNLOCK  = ConvertFrom-CodePoints @(0x89E3,0x9664,0x9501,0x5B58)
 $S_BTN_REFRESH = ConvertFrom-CodePoints @(0x5237,0x65B0,0x5168,0x90E8,0x72B6,0x6001)
 $S_OK          = ConvertFrom-CodePoints @(0x64CD,0x4F5C,0x6210,0x529F)
@@ -606,12 +619,8 @@ function Save-ConfigFromUi {
 function Refresh-AllStatus {
     # Watcher status
     $ws = Get-CcWatcherRuntimeState -StatusFilePath $StatusFilePath
-    $lblWStatus.Text = if ($ws.IsRunning) {
-        "Watcher: RUNNING (PID=$($ws.Pid), triggers=$($ws.TriggerCount)) | $($ws.LastNote)"
-    } else {
-        "Watcher: STOPPED | $($ws.LastNote)"
-    }
-    $btnWStart.Enabled = (-not $ws.IsRunning)
+    $lblWStatus.Text = "Watcher: $($ws.State) | $($ws.LastNote)"
+    $btnWStart.Enabled = (!$ws.IsRunning -and $ws.State -cne 'UNKNOWN')
     $btnWStop.Enabled  = $ws.IsRunning
 
     # Scheduled task status
@@ -661,9 +670,17 @@ $btnSave.Add_Click({
 
 $btnWStart.Add_Click({
     try {
+        $live=Get-CcWatcherRuntimeState $StatusFilePath
+        if ($live.IsRunning -or $live.State -ceq 'UNKNOWN') { throw 'WATCHER_STATE_UNCERTAIN_OR_ACTIVE' }
         [void](Save-ConfigFromUi)
         $wPid = Start-CcRealtimeWatcherHidden -WatcherScriptPath $WatcherScriptPath -ConfigPath $ConfigPath -LogPath $LogPath -StatusFilePath $StatusFilePath -StopFilePath $StopFilePath -LatchFilePath $LatchFilePath
-        Start-Sleep -Milliseconds 700
+        $deadline=[datetime]::UtcNow.AddSeconds(6)
+        do {
+            Start-Sleep -Milliseconds 200
+            $live=Get-CcWatcherRuntimeState $StatusFilePath
+            if ($live.IsRunning -and $live.Pid -eq $wPid -and $live.State -cin @('RUNNING','BUSY')) { break }
+        } while ([datetime]::UtcNow -lt $deadline)
+        if (!$live.IsRunning -or $live.Pid -ne $wPid -or $live.State -cnotin @('RUNNING','BUSY')) { throw 'WATCHER_START_UNVERIFIED' }
         Refresh-AllStatus
     } catch {
         Refresh-AllStatus
@@ -733,38 +750,40 @@ $btnSStop.Add_Click({
 
 $btnStopCli.Add_Click({
     try {
-        $found = @(Get-CcBlockingCodexCliProcesses)
+        $found = @(Get-CcManagedCliTarget)
         if ($found.Count -eq 0) {
             [void][System.Windows.Forms.MessageBox]::Show(
-                'No active codex resume CLI process was found. Click Retry in Codex Desktop (or restart Codex Desktop if a shared daemon lease still holds the banner).',
+                'No verified CLI launched by this installation was found. No process was stopped. Check the original thread separately.',
                 $S_TITLE,
                 'OK',
                 'Information'
             )
             return
         }
-        $pidList = (@($found | ForEach-Object { [string]$_.ProcessId + ' (' + [string]$_.Mode + ')' })) -join ', '
+        if ($found.Count -ne 1) { throw 'CLI_TARGET_AMBIGUOUS' }
+        $confirmed=$found[0]
+        $pidList=[string]$confirmed.ProcessId+' ('+[string]$confirmed.Mode+')'
         $answer = [System.Windows.Forms.MessageBox]::Show(
-            ("Stop $($found.Count) codex resume CLI process(es): $pidList ?`r`nDesktop and app-server processes will NOT be stopped."),
+            ("Force stop the last managed CLI, PID $pidList ? Unsaved work may be lost. This does not clear any safety latch or prove that a thread was unlocked."),
             $S_TITLE,
             'YesNo',
             'Warning',
             'Button2'
         )
         if ($answer -ne 'Yes') { return }
-        $res = Stop-CcBlockingCodexCliProcesses
+        Stop-CcBlockingCodexCliProcesses -Confirmed $confirmed
         $cfg = Read-CcAutoSwitchConfig -ConfigPath $ConfigPath
-        Write-CcRotatedLog -LogPath $LogPath -Tag 'CLI_FORCE_STOPPED' -Message ("found=$($res.FoundCount) stopped=$($res.StoppedPids -join ',') failed=$($res.FailedPids -join ',') skipped=$($res.SkippedCount)") -MaxLogBytes $cfg.MaxLogBytes
+        Write-CcRotatedLog -LogPath $LogPath -Tag 'CLI_FORCE_STOPPED' -Message 'Managed child exit verified. Lease not verified.' -MaxLogBytes $cfg.MaxLogBytes
         Refresh-AllStatus
         [void][System.Windows.Forms.MessageBox]::Show(
-            ("Stopped=$($res.StoppedPids.Count), Failed=$($res.FailedPids.Count), Skipped=$($res.SkippedCount).`r`nReturn to Codex Desktop and click Retry on the locked thread."),
+            'Managed CLI exit verified. Check the thread lock in Desktop. No latch or receipt was cleared.',
             $S_OK,
             'OK',
             'Information'
         )
     } catch {
         Refresh-AllStatus
-        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, $S_ERR)
+        [void][System.Windows.Forms.MessageBox]::Show('CLI stop was blocked or could not be verified. Check for a running pipeline or changed process.', $S_ERR)
     }
 })
 
@@ -782,6 +801,22 @@ $btnUnlock.Add_Click({
 
 $btnRefresh.Add_Click({ Refresh-AllStatus })
 
+function Update-CcMultiControls {
+    $chkMulti.Enabled=($cmbMode.SelectedIndex -eq 0)
+    $txtMaxTasks.Enabled=($chkMulti.Enabled -and $chkMulti.Checked)
+}
+$cmbMode.Add_SelectedIndexChanged({ Update-CcMultiControls })
+$chkMulti.Add_CheckedChanged({ Update-CcMultiControls })
 Load-UiFromConfig
+Update-CcMultiControls
 Refresh-AllStatus
-[void]$form.ShowDialog()
+$healthTimer=New-Object System.Windows.Forms.Timer
+$healthTimer.Interval=15000
+$healthTimer.Add_Tick({
+    $ws=Get-CcWatcherRuntimeState $StatusFilePath
+    $lblWStatus.Text="Watcher: $($ws.State) | $($ws.LastNote)"
+    $btnWStart.Enabled=(!$ws.IsRunning -and $ws.State -cne 'UNKNOWN')
+    $btnWStop.Enabled=$ws.IsRunning
+})
+try { $healthTimer.Start(); [void]$form.ShowDialog() }
+finally { $healthTimer.Stop(); $healthTimer.Dispose() }

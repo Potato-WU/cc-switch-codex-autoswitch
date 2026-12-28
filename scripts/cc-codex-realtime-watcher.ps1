@@ -283,14 +283,16 @@ function Test-WatcherShouldTriggerPipeline {
     if (-not [bool]$Config.WatcherEnabled) {
         return [pscustomobject]@{ ShouldTrigger = $false; SkipReason = 'WATCHER_DISABLED_IN_CONFIG' }
     }
-    if ($LatchIsLocked) {
-        return [pscustomobject]@{ ShouldTrigger = $false; SkipReason = 'LATCH_LOCKED' }
+    if ($SeenDedupKeys.Contains([string]$Signal.DedupKey)) {
+        return [pscustomobject]@{ ShouldTrigger = $false; SkipReason = 'DUPLICATE_EVENT_KEY' }
     }
+    # A live owner may hold a transient in-progress latch. Defer observation only.
+    # Once idle, a remaining latch must block the event without any invocation.
     if ($SwitchMutexBusy) {
         return [pscustomobject]@{ ShouldTrigger = $false; SkipReason = 'SWITCH_PIPELINE_ALREADY_RUNNING' }
     }
-    if ($SeenDedupKeys.Contains([string]$Signal.DedupKey)) {
-        return [pscustomobject]@{ ShouldTrigger = $false; SkipReason = 'DUPLICATE_EVENT_KEY' }
+    if ($LatchIsLocked) {
+        return [pscustomobject]@{ ShouldTrigger = $false; SkipReason = 'LATCH_LOCKED' }
     }
     if ($null -ne $LastTriggerCompletedUtc) {
         $elapsed = ($NowUtc - ([datetime]$LastTriggerCompletedUtc)).TotalSeconds
@@ -311,6 +313,40 @@ function Test-WatcherShouldTriggerPipeline {
     }
     return [pscustomobject]@{ ShouldTrigger = $true; SkipReason = 'OK' }
 }
+# A busy pipeline has not accepted the event. Keep only a cursor and a deadline.
+# Every retry reopens the original file and repeats metadata, signal and gate checks.
+function Set-CcWatcherDeferral {
+    param([hashtable]$Pending,[string]$Path,$Signal,[datetime]$NowUtc,[string]$Reason,
+          [long]$PreviousOffset,[string]$PreviousStamp,[int]$Capacity=128)
+    if ($Reason -cnotin @('SWITCH_PIPELINE_ALREADY_RUNNING','CONCURRENT_RUN_BLOCKED') -or
+        !$Signal -or !$Signal.Triggered -or !$Signal.DedupKey -or $Signal.EventUtc -isnot [datetime] -or
+        $Signal.EventUtc -gt $NowUtc -or ($NowUtc-$Signal.EventUtc).TotalSeconds -ge 120) { return $false }
+    if (!$Pending.ContainsKey($Path) -and $Pending.Count -ge $Capacity) { return $false }
+    $Pending[$Path]=@{Next=$NowUtc.AddSeconds(2);Until=$Signal.EventUtc.AddSeconds(120)
+        Offset=$PreviousOffset; Stamp=$PreviousStamp; Key=[string]$Signal.DedupKey}
+    return $true
+}
+
+function Get-CcDueWatcherPaths([hashtable]$Pending,[datetime]$NowUtc) {
+    foreach($path in @($Pending.Keys)){
+        if ($Pending[$path].Until -le $NowUtc) { $Pending.Remove($path); continue }
+        if ($Pending[$path].Next -le $NowUtc) { $path }
+    }
+}
+
+function Test-CcPipelineCollision([int]$Code,[string]$Summary) {
+    if ($Code -ne 1) { return $false }
+    $seen=@{}
+    foreach ($field in ($Summary -split ' ')) {
+        if ($field -cnotmatch '^(Status|ReasonCode|ContinuationStatus|DetectedUnfinishedTaskCount|ResumedTaskCount|ExternalTaskCount|SkippedTaskCount|UnverifiedTaskCount)=([A-Z_0-9]+)\z' -or $seen.ContainsKey($Matches[1])) { return $false }
+        $k=$Matches[1]; $v=$Matches[2]
+        if ($k -like '*Count' -and $v -cne '0') { return $false }
+        $seen[$k]=$v
+    }
+    return ($seen.ContainsKey('Status') -and $seen['Status'] -ceq 'BLOCKED' -and
+        $seen.ContainsKey('ReasonCode') -and $seen['ReasonCode'] -ceq 'CONCURRENT_RUN_BLOCKED' -and
+        (!$seen.ContainsKey('ContinuationStatus') -or $seen['ContinuationStatus'] -ceq 'NOT_RUN'))
+}
 
 function Write-WatcherStatusFile {
     param(
@@ -323,6 +359,7 @@ function Write-WatcherStatusFile {
     $obj = [pscustomobject]@{
         Pid                    = $PID
         StartedAtUtc           = $script:WatcherInstance
+        HeartbeatVersion       = 1
         State                  = $State
         UpdatedAtUtc           = (Get-Date).ToUniversalTime().ToString('o')
         TriggerCount           = $TriggerCount
@@ -381,6 +418,9 @@ $script:WatcherInstance = [Diagnostics.Process]::GetCurrentProcess().StartTime.T
 $watcherMutexName = if ($DryRunWatcher) { Get-CcMutexName ('DryRun_' + $PID) } else { Get-CcMutexName 'Watcher' }
 $wMutex = New-Object System.Threading.Mutex($false, $watcherMutexName)
 $wAcquired = $false
+$cfg=$null
+$triggerCount=0
+$phase='INIT'
 try {
     try { $wAcquired = $wMutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $wAcquired = $true }
     if (-not $wAcquired) {
@@ -401,7 +441,11 @@ try {
     $cfg = Read-CcAutoSwitchConfig -ConfigPath $ConfigPath -RequireExisting
     Write-CcRotatedLog -LogPath $LogPath -Tag 'WATCHER_START' -Message ("Started PID=$PID dryRun=$DryRunWatcher threshold=$($cfg.QuotaThresholdOperator) $($cfg.QuotaThresholdPercent)% mode=$($cfg.ContinuationMode) cooldown=$($cfg.WatcherCooldownSeconds)s") -MaxLogBytes $cfg.MaxLogBytes
 
-    $offsets   = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $phase='SUBSCRIBE'
+    $deferred=@{}
+    $nextHeartbeat=[datetime]::UtcNow.AddSeconds(15)
+    $configSuspended=$false
+    $offsets = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)
     $stamps = @{}
     $lastVisit = @{}
     $retryCounts = @{}
@@ -444,7 +488,14 @@ try {
         # Reconcile tails after subscription. Ignore pre-start events even if still fresh.
         $pendingPaths.Enqueue('!RESCAN')
         Write-WatcherStatusFile -Path $StatusFilePath -State 'RUNNING' -LastNote 'Watching Desktop events.' -Config $cfg
+        $phase='EVENT_LOOP'
         while ($true) {
+            $clock=[datetime]::UtcNow
+            if ($clock -ge $nextHeartbeat) {
+                $health=if ($configSuspended) {'CONFIG_INVALID: triggers suspended.'} elseif ($deferred.Count) {'Waiting for busy pipeline.'} else {'Watching Desktop events.'}
+                Write-WatcherStatusFile -Path $StatusFilePath -State RUNNING -LastNote $health -Config $cfg -TriggerCount $triggerCount
+                $nextHeartbeat=$clock.AddSeconds(15)
+            }
             if ((Test-Path -LiteralPath $StopFilePath) -and [IO.File]::ReadAllText($StopFilePath) -ceq $script:WatcherInstance) {
                 Remove-Item -LiteralPath $StopFilePath -Force -ErrorAction SilentlyContinue
                 Write-CcRotatedLog -LogPath $LogPath -Tag 'WATCHER_STOP' -Message "Received graceful stop signal (PID=$PID)." -MaxLogBytes $cfg.MaxLogBytes
@@ -456,6 +507,7 @@ try {
             }
 
             $batch = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach($due in @(Get-CcDueWatcherPaths $deferred $clock)) { [void]$batch.Add($due) }
             $item = $null
             $rescan = ([DateTime]::UtcNow - $lastReconcile).TotalSeconds -gt 60
             while ($pendingPaths.TryDequeue([ref]$item)) {
@@ -482,20 +534,31 @@ try {
             }
 
             # Hot-reload config on active event so GUI edits apply immediately
-            try { $cfg = Read-CcAutoSwitchConfig -ConfigPath $ConfigPath -RequireExisting } catch {
+            try { $cfg = Read-CcAutoSwitchConfig -ConfigPath $ConfigPath -RequireExisting; $configSuspended=$false } catch {
+                $configSuspended=$true
+                $deferred.Clear()
                 Write-WatcherStatusFile -Path $StatusFilePath -State 'RUNNING' -LastNote 'CONFIG_INVALID: triggers suspended.' -TriggerCount $triggerCount
                 Start-Sleep -Milliseconds 800
                 continue
             }
             foreach ($fp in $batch) {
               try {
-                if (Test-Path -LiteralPath $StopFilePath) { break }
+                if ((Test-Path -LiteralPath $StopFilePath) -and [IO.File]::ReadAllText($StopFilePath) -ceq $script:WatcherInstance) { break }
+                $retry=$deferred[$fp]
+                if ($retry -and $retry.Next -gt [datetime]::UtcNow) { continue }
+                # Retain the cursor on transient read errors, with the original expiry.
+                if ($retry) { $retry.Next=[datetime]::UtcNow.AddSeconds(2) }
                 if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) { continue }
                 $lastVisit[$fp] = [DateTime]::UtcNow
                 $meta = Read-RolloutSessionOriginator -FilePath $fp
                 if ($meta.Originator -cne 'Codex Desktop' -or !$meta.ThreadId) { continue }
                 $prevOff = if ($offsets.ContainsKey($fp)) { [long]$offsets[$fp] } else { -1L }
-                $delta = Read-RolloutAppendedLines -FilePath $fp -LastOffset $prevOff -PreviousStamp $stamps[$fp] -InitialTailBytes 2097152
+                $prevStamp=[string]$stamps[$fp]
+                if ($retry -and $retry.Until -gt [datetime]::UtcNow) {
+                    $prevOff=[long]$retry.Offset
+                    $prevStamp=[string]$retry.Stamp
+                }
+                $delta = Read-RolloutAppendedLines -FilePath $fp -LastOffset $prevOff -PreviousStamp $prevStamp -InitialTailBytes 2097152
                 if ($delta.Oversized) { Write-CcRotatedLog $LogPath 'WATCHER_SKIP' 'Oversized JSONL record skipped.' $cfg.MaxLogBytes }
                 $nowUtc = [datetime]::UtcNow
                 $sig = Inspect-RolloutLinesForQuotaTrigger `
@@ -505,11 +568,23 @@ try {
                     -Config $cfg `
                     -NotBeforeUtc $startedAtUtc `
                     -NowUtc $nowUtc
+                $deferred.Remove($fp)
                 $offsets[$fp] = $delta.NewOffset
                 $stamps[$fp] = $delta.Stamp
                 $retryCounts.Remove($fp)
                 if ($delta.More) { $pendingPaths.Enqueue($fp) }
                 if (-not [bool]$sig.Triggered) { continue }
+                # An old replay cursor cannot authorize a different, older signal after replacement.
+                if ($retry -and $sig.DedupKey -cne $retry.Key -and $sig.EventUtc -le $retry.Until.AddSeconds(-120)) { continue }
+                if ($retry -and $sig.DedupKey -ceq $retry.Key) {
+                    $guardFile=$LatchFilePath+'.guard'
+                    if (Test-Path -LiteralPath $guardFile) {
+                        try {
+                            $lastSwitchUtc=[datetime]::ParseExact([IO.File]::ReadAllText($guardFile),'o',[cultureinfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                        } catch { continue }
+                        if ($sig.EventUtc -le $lastSwitchUtc) { continue }
+                    }
+                }
 
                 $latchLocked = Test-IsAutoSwitchLatchLocked -Path $LatchFilePath
                 $mutexBusy = if ($DryRunWatcher) { $false } else { Test-IsSwitchMutexCurrentlyBusy }
@@ -525,6 +600,10 @@ try {
                     -LastTriggerSignalType $lastTriggerSignalType
 
                 if (-not [bool]$dec.ShouldTrigger) {
+                    if (Set-CcWatcherDeferral $deferred $fp $sig $nowUtc $dec.SkipReason $prevOff $prevStamp) {
+                        if (!$retry) { Write-CcRotatedLog $LogPath 'WATCHER_DEFER' 'Busy pipeline. Rechecking fresh signal.' $cfg.MaxLogBytes }
+                        continue
+                    }
                     Write-CcRotatedLog -LogPath $LogPath -Tag 'WATCHER_SKIP' -Message ("Signal=$($sig.SignalType) skipped: $($dec.SkipReason)") -MaxLogBytes $cfg.MaxLogBytes
                     continue
                 }
@@ -559,24 +638,25 @@ try {
                 } else {
                     throw 'UNKNOWN_SIGNAL_TYPE'
                 }
-                if ([string]$cfg.ContinuationMode -cne 'DetectOnly') {
-                    $pArgs += @('-AutoContinueTasks', '-ContinuationMode', ([string]$cfg.ContinuationMode))
-                    if ([bool]$cfg.AllowMultipleTasks -and [string]$cfg.ContinuationMode -ceq 'DesktopUiResume') {
-                        $pArgs += @('-AllowMultipleTasks', '-MaxTasksToResume', ([string]$cfg.MaxTasksToResume))
-                    } else {
-                        $pArgs += @('-MultiTaskPolicy', 'Block')
-                    }
-                }
+                $pArgs += @(Get-CcAutoContinuationArguments $cfg)
                 if ([bool]$cfg.IncludeAbortedTasks)      { $pArgs += '-IncludeAbortedTasks' }
                 if ([bool]$cfg.RestoreWindowIfMinimized) { $pArgs += '-RestoreWindowIfMinimized' }
 
                 $runOutcome = 'SWITCHED'
+                Write-WatcherStatusFile -Path $StatusFilePath -State RUNNING -LastNote 'PIPELINE_ACTIVE' -Config $cfg -TriggerCount $triggerCount
                 try {
                     $outLines = & (Join-Path $PSHOME 'powershell.exe') @pArgs 2>&1
                     $ec = $LASTEXITCODE
                     $statusLine = Get-CcPipelineSummary $outLines
                     Write-CcRotatedLog -LogPath $LogPath -Tag 'WATCHER_RESULT' -Message ("ExitCode=$ec | $statusLine") -MaxLogBytes $cfg.MaxLogBytes
                     Write-WatcherStatusFile -Path $StatusFilePath -State 'RUNNING' -LastNote ("Last run exit=$ec ($($sig.SignalType))") -Config $cfg -TriggerCount $triggerCount
+                    # A second instance can win after our non-blocking mutex check.
+                    # Only this exact pre-entry rejection is safe to reconsider.
+                    if ((Test-CcPipelineCollision $ec $statusLine) -and
+                        (Set-CcWatcherDeferral $deferred $fp $sig ([datetime]::UtcNow) 'CONCURRENT_RUN_BLOCKED' $prevOff $prevStamp)) {
+                        [void]$seenKeys.Remove([string]$sig.DedupKey)
+                        continue
+                    }
                     if ($ec -eq 0 -and $statusLine -match 'Status=NO_SWITCH_NEEDED') {
                         $runOutcome = 'NO_SWITCH'
                     } elseif ($ec -eq 0) {
@@ -612,8 +692,17 @@ try {
         if ($null -ne $evChanged) { Remove-Job -Id $evChanged.Id -Force -ErrorAction SilentlyContinue }
         $fsw.EnableRaisingEvents = $false
         $fsw.Dispose()
-        Write-WatcherStatusFile -Path $StatusFilePath -State 'STOPPED' -LastNote 'Watcher stopped cleanly.' -Config $cfg -TriggerCount $triggerCount
     }
+    Write-WatcherStatusFile -Path $StatusFilePath -State 'STOPPED' -LastNote 'Watcher stopped cleanly.' -Config $cfg -TriggerCount $triggerCount
+} catch {
+    if ($wAcquired) {
+        $failType=$_.Exception.GetType().Name
+        if ($failType -cnotmatch '^[A-Za-z0-9_]{1,64}$') { $failType='UNKNOWN' }
+        $failure="WATCHER_FAILED phase=$phase line=$($_.InvocationInfo.ScriptLineNumber) type=$failType"
+        try { Write-WatcherStatusFile -Path $StatusFilePath -State FAILED -LastNote $failure -Config $cfg -TriggerCount $triggerCount } catch {}
+        try { Write-CcRotatedLog -LogPath $LogPath -Tag WATCHER_ERROR -Message $failure } catch {}
+    }
+    exit 1
 } finally {
     if ($wAcquired) { try { $wMutex.ReleaseMutex() } catch {} }
     $wMutex.Dispose()

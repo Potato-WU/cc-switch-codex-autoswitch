@@ -383,7 +383,7 @@ try {
         '-StopFilePath', $wStopPath,
         '-LatchFilePath', $wLatch,
         '-DryRunWatcher',
-        '-MaxRuntimeSeconds', '15'
+        '-MaxRuntimeSeconds', '40'
     )
     $wQuoted = foreach ($item in $wArgs) { '"' + $item + '"' }
     $wProc = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList ($wQuoted -join ' ') -WindowStyle Hidden -PassThru
@@ -420,6 +420,16 @@ try {
         }
     }
     Assert-True $detected '4B: real FileSystemWatcher detected appended 11% remaining (<=12%) within seconds'
+    # Confirm the isolated watcher refreshes its heartbeat without another event.
+    $startHealth=Get-CcWatcherRuntimeState -StatusFilePath $wStatPath
+    $beatClock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 300
+        $healthAfter=Get-CcWatcherRuntimeState -StatusFilePath $wStatPath
+        if ($healthAfter.UpdatedAtUtc -cne $startHealth.UpdatedAtUtc -and $healthAfter.LastNote -ceq 'Watching Desktop events.') { break }
+    } while ($beatClock.Elapsed.TotalSeconds -lt 20)
+    Assert-True ($healthAfter.State -ceq 'RUNNING' -and $healthAfter.Pid -eq $wProc.Id -and $healthAfter.UpdatedAtUtc -cne $startHealth.UpdatedAtUtc) '4B: live idle heartbeat and exact instance'
+    Assert-Equal $healthAfter.TriggerCount 1 '4B: heartbeat never triggers a second pipeline'
 
     # Gracefully stop watcher via stop file
     $stoppedOk = Stop-CcRealtimeWatcherGracefully -StatusFilePath $wStatPath -StopFilePath $wStopPath -WaitMs 5000
@@ -439,26 +449,62 @@ try {
         [pscustomobject]@{ ProcessId = 1008; Name = 'codex.exe'; SessionId = 2; CreationDate = $nowCli; ExecutablePath = 'C:\Program Files\WindowsApps\OpenAI.Codex\app\resources\codex.exe'; CommandLine = 'codex.exe resume 44444444-4444-4444-8444-444444444444' },
         [pscustomobject]@{ ProcessId = 1009; Name = 'codex.exe'; SessionId = 1; CreationDate = $nowCli; ExecutablePath = 'C:\Program Files\WindowsApps\OpenAI.Codex\app\resources\codex.exe'; CommandLine = 'codex.exe resume 55555555-5555-4555-8555-555555555555' }
     )
-    $foundCli = @(Get-CcBlockingCodexCliProcesses -Processes $synthCliProcs -CurrentPid 1009 -CurrentSessionId 1)
-    Assert-Equal $foundCli.Count 2 '5A: selects only current-session codex resume CLI processes (excludes daemon/app-server/self/other-session/empty)'
-    Assert-Equal $foundCli[0].ProcessId 1001 '5A: selects interactive resume PID 1001'
-    Assert-Equal $foundCli[0].Mode 'INTERACTIVE_RESUME' '5A: labels interactive resume mode'
-    Assert-Equal $foundCli[1].ProcessId 1002 '5A: selects exec resume PID 1002'
-    Assert-Equal $foundCli[1].Mode 'EXEC_RESUME' '5A: labels exec resume mode'
-
-    $stopLog = [Collections.Generic.List[int]]::new()
-    $stopRes = Stop-CcBlockingCodexCliProcesses -Processes $synthCliProcs -CurrentPid 1009 -CurrentSessionId 1 -StopProcessAction ({ param($t) $stopLog.Add([int]$t.ProcessId) }.GetNewClosure())
-    Assert-Equal $stopRes.FoundCount 2 '5B: Stop reports FoundCount=2'
-    Assert-Equal (($stopRes.StoppedPids) -join ',') '1001,1002' '5B: Stop stops only verified CLI PIDs'
-    Assert-Equal $stopRes.FailedPids.Count 0 '5B: Stop reports zero failures on success'
-    Assert-Equal $stopRes.SkippedCount 0 '5B: Stop reports zero skipped'
-
-    $stopErr = Stop-CcBlockingCodexCliProcesses -Processes $synthCliProcs -CurrentPid 1009 -CurrentSessionId 1 -StopProcessAction ({ param($t) if ($t.ProcessId -eq 1002) { throw 'ACCESS_DENIED' } }.GetNewClosure())
-    Assert-Equal (($stopErr.StoppedPids) -join ',') '1001' '5C: Stop records succeeded PID when sibling fails'
-    Assert-Equal (($stopErr.FailedPids) -join ',') '1002' '5C: Stop records failed PID when StopProcessAction throws'
+    # Synthetic marker only. No live command enumeration or termination here.
+    $markerPath=Join-Path $tempRoot 'cli-owner-test'
+    $stamp=$nowCli.ToUniversalTime()
+    $mockProc=[pscustomobject]@{Id=1001;ProcessName='codex';SessionId=1;StartTime=$stamp;HasExited=$false}
+    $tid1='11111111-1111-4111-8111-111111111111'
+    $tid2='22222222-2222-4222-8222-222222222222'
+    $expectedExe=$synthCliProcs[0].ExecutablePath
+    Save-CcCliOwner $mockProc $tid1 INTERACTIVE_RESUME $markerPath
+    $owner=Read-CcCliOwner $markerPath
+    Assert-True ($null -ne $owner -and $owner.ProcessId -eq 1001) 'Owned child marker loaded'
+    Assert-True (!([IO.File]::ReadAllText($markerPath).Contains($tid1))) 'Raw thread never persisted'
+    $first=Resolve-CcManagedCliTarget $owner $synthCliProcs $expectedExe 1
+    Assert-Equal $first.ProcessId 1001 'Only the owned process selected'
+    Assert-Equal $first.Mode 'INTERACTIVE_RESUME' 'Manual marker matches exact command'
+    Assert-True ($null -eq (Resolve-CcManagedCliTarget $null $synthCliProcs $expectedExe 1)) 'No marker means no stop'
+    Assert-True ($null -eq (Resolve-CcManagedCliTarget $owner $synthCliProcs $expectedExe 2)) 'Wrong session rejected'
+    foreach($variant in @('different','prompt','path','daemon','server','ide','missingTime','noPath','noSession','timeDrift','pidReuse','duplicate','changedMode','unknown')) {
+        $p=$synthCliProcs[0].PSObject.Copy()
+        switch ($variant) {
+            'different' {$p.CommandLine=$p.CommandLine.Replace($tid1,$tid2)}
+            'prompt' {$p.CommandLine='codex.exe exec "how to resume a job"'}
+            'path' {$p.CommandLine='"X:\resume\codex.exe" --help'}
+            'daemon' {$p.ExecutablePath=$synthCliProcs[3].ExecutablePath}
+            'server' {$p.CommandLine=$synthCliProcs[2].CommandLine}
+            'ide' {$p.ExecutablePath='X:\.vscode\extensions\fake\codex.exe'}
+            'missingTime' {$p.CreationDate=$null}
+            'noPath' {$p.ExecutablePath=''}
+            'noSession' {$p.SessionId=$null}
+            'timeDrift' {$p.CreationDate=$stamp.AddTicks(10)}
+            'pidReuse' {$p.CreationDate=$stamp.AddMilliseconds(1)}
+            'changedMode' {$p.CommandLine=$synthCliProcs[1].CommandLine.Replace($tid2,$tid1)}
+            'unknown' {$p.CommandLine=''}
+        }
+        $rows=@($p)
+        if ($variant -eq 'duplicate') { $rows+=$p }
+        Assert-True ($null -eq (Resolve-CcManagedCliTarget $owner $rows $expectedExe 1)) "Reject ambiguous CLI $variant"
+    }
+    $mockProc.Id=1002
+    Save-CcCliOwner $mockProc $tid2 EXEC_RESUME $markerPath
+    $second=Resolve-CcManagedCliTarget (Read-CcCliOwner $markerPath) $synthCliProcs $expectedExe 1
+    Assert-Equal $second.Mode 'EXEC_RESUME' 'Automatic marker matches exact command'
+    $stops=[Collections.Generic.List[int]]::new()
+    $stopMock={ param($target) $stops.Add($target.ProcessId); return $true }
+    Assert-Throws { Invoke-CcConfirmedCliStop $first {$second} $stopMock } 'CLI_TARGET_CHANGED' 'Never act on new process after confirmation'
+    Assert-Throws { Invoke-CcConfirmedCliStop $first {$null} $stopMock } 'CLI_TARGET_CHANGED' 'Disappeared target rejected'
+    Assert-Throws { Invoke-CcConfirmedCliStop $first {$first;$second} $stopMock } 'CLI_TARGET_CHANGED' 'Additional result rejected'
+    Assert-Equal $stops.Count 0 'No callback before identity is verified'
+    Invoke-CcConfirmedCliStop $first {$first} $stopMock
+    Assert-Equal ($stops -join ',') '1001' 'Only confirmed target passed to mock'
+    Assert-Throws {Invoke-CcConfirmedCliStop $first {$first} {$false}} 'CLI_EXIT_UNVERIFIED' 'Failed stop never reports exit'
+    Assert-Throws {Invoke-CcConfirmedCliStop $first {$first} {'true'}} 'CLI_EXIT_UNVERIFIED' 'String is not proof'
+    [IO.File]::WriteAllText($markerPath,'invalid')
+    Assert-Throws {Read-CcCliOwner $markerPath} 'INVALID_CLI_MARKER' 'Corrupt marker rejected'
 
     # Group 6: Multi-task config fields (AllowMultipleTasks / MaxTasksToResume) & legacy backward compatibility
-    Assert-True ([bool]$defCfg.AllowMultipleTasks -and $defCfg.MaxTasksToResume -eq 3) '6A: default config enables AllowMultipleTasks with MaxTasksToResume=3'
+    Assert-True (!$defCfg.AllowMultipleTasks -and $defCfg.MaxTasksToResume -eq 3) 'New installs require explicit batch opt-in'
     $legacyCfgPath = Join-Path $tempRoot 'legacy_v1_config.json'
     [System.IO.File]::WriteAllText($legacyCfgPath, (@{
         SchemaVersion            = 1
@@ -476,7 +522,7 @@ try {
         UpdatedAtUtc             = ''
     } | ConvertTo-Json -Depth 4), [System.Text.Encoding]::UTF8)
     $legLoaded = Read-CcAutoSwitchConfig -ConfigPath $legacyCfgPath -RequireExisting
-    Assert-True ([bool]$legLoaded.AllowMultipleTasks -and $legLoaded.MaxTasksToResume -eq 3) '6B: legacy v1 config without new multi-task fields still loads cleanly under -RequireExisting'
+    Assert-True (!$legLoaded.AllowMultipleTasks -and $legLoaded.MaxTasksToResume -eq 3) 'Legacy v1 never silently opts into multi-task'
     Assert-Throws { Parse-StrictIntInRange -RawValue '0' -MinValue 1 -MaxValue 5 -FieldName 'MaxTasksToResume' } 'VALIDATION_ERROR' '6C: MaxTasksToResume=0 rejected'
     Assert-Throws { Parse-StrictIntInRange -RawValue '6' -MinValue 1 -MaxValue 5 -FieldName 'MaxTasksToResume' } 'VALIDATION_ERROR' '6C: MaxTasksToResume=6 rejected'
     Assert-Throws { Test-AndNormalizeCcAutoSwitchConfig -RawConfig ([pscustomobject]@{ AllowMultipleTasks = 'true' }) } 'VALIDATION_ERROR' '6C: string boolean for AllowMultipleTasks rejected'
@@ -494,6 +540,65 @@ try {
         MaxLogBytes              = 1048576
     })
     Assert-True ((-not [bool]$multiCustom.AllowMultipleTasks) -and $multiCustom.MaxTasksToResume -eq 2) '6D: custom AllowMultipleTasks=false & MaxTasksToResume=2 persisted accurately'
+    Assert-Throws {Test-AndNormalizeCcAutoSwitchConfig ([pscustomobject]@{AllowMultipleTasks=$true})} 'VALIDATION_ERROR' 'Explicit maximum required'
+    foreach ($cm in @('DesktopUiResume','ExecResume','DetectOnly')){
+        foreach($allow in @($true,$false)){
+            foreach($limit in 1..5){
+                $inputCfg=Get-DefaultCcAutoSwitchConfig
+                $inputCfg.ContinuationMode=$cm; $inputCfg.AllowMultipleTasks=$allow; $inputCfg.MaxTasksToResume=$limit
+                $arguments=@(Get-CcAutoContinuationArguments $inputCfg)
+                Assert-Equal ($arguments -contains '-AllowMultipleTasks') ($allow -and $cm -eq 'DesktopUiResume') "Opt-in batch $cm $allow $limit"
+                if ($cm -eq 'DetectOnly') {Assert-Equal $arguments.Count 0 'Detect-only never resumes'}
+                if ($allow -and $cm -eq 'DesktopUiResume'){Assert-Equal $arguments[-1] ([string]$limit) 'Pass through explicit cap'}
+            }
+        }
+    }
+    $clock=[datetime]::UtcNow
+    $old=$clock.AddMinutes(-2).ToString('o')
+    Assert-Equal (Get-CcWatcherHealth $false RUNNING $old '' $true $clock) 'EXITED' 'Dead instance not running'
+    Assert-Equal (Get-CcWatcherHealth $true RUNNING $old '' $true $clock) 'STALE' 'Stale heartbeat'
+    Assert-Equal (Get-CcWatcherHealth $true RUNNING $old '' $false $clock) 'LEGACY' 'Old instances do not advertise heartbeats'
+    Assert-Equal (Get-CcWatcherHealth $true RUNNING $old PIPELINE_ACTIVE $true $clock) 'BUSY' 'A pipeline can take longer'
+    Assert-Equal (Get-CcWatcherHealth $true RUNNING $clock.ToString('o') '' $true $clock) 'RUNNING' 'Healthy heartbeat'
+    Assert-Equal (Get-CcWatcherHealth $true RUNNING $clock.ToString('o') 'CONFIG_INVALID' $true $clock) 'SUSPENDED' 'Triggers suspended'
+    $pending=@{}
+    $fakeSignal=[pscustomobject]@{Triggered=$true;EventUtc=$clock.AddSeconds(-1);DedupKey='key1'}
+    Assert-True (Set-CcWatcherDeferral $pending 'a' $fakeSignal $clock SWITCH_PIPELINE_ALREADY_RUNNING 500 'stamp') 'Defer busy signal'
+    Assert-Equal $pending['a'].Offset 500L 'Recheck starts at original offset'
+    Assert-Equal @(Get-CcDueWatcherPaths $pending $clock).Count 0 'Never spin'
+    Assert-Equal @(Get-CcDueWatcherPaths $pending $clock.AddSeconds(3)).Count 1 'Deferred signal reconsidered'
+    Assert-Equal @(Get-CcDueWatcherPaths $pending $clock.AddSeconds(120)).Count 0 'Expired signals ignored'
+    Assert-Equal $pending.Count 0 'Expired queue entries removed'
+    foreach($cause in @('COOLDOWN_ACTIVE','LATCH_LOCKED','DUPLICATE_EVENT_KEY','UNKNOWN_LOCKED','ABORTED','FAILED')){
+        Assert-True (!(Set-CcWatcherDeferral $pending 'a' $fakeSignal $clock $cause 500 'stamp')) "No unsafe retry $cause"
+    }
+    Assert-True (Test-CcPipelineCollision 1 'Status=BLOCKED ReasonCode=CONCURRENT_RUN_BLOCKED DetectedUnfinishedTaskCount=0 ContinuationStatus=NOT_RUN ResumedTaskCount=0') 'Exact pre-entry rejection'
+    Assert-True (!(Test-CcPipelineCollision 1 'Status=UNKNOWN_LOCKED ReasonCode=CONCURRENT_RUN_BLOCKED')) 'No retry on uncertainty'
+    Assert-True (!(Test-CcPipelineCollision 1 'Status=BLOCKED ReasonCode=CONCURRENT_RUN_BLOCKED ResumedTaskCount=1')) 'No retry after action'
+    Assert-True (!(Set-CcWatcherDeferral $pending 'b' $fakeSignal $clock.AddSeconds(121) CONCURRENT_RUN_BLOCKED 0 '')) 'No expired replays'
+    $replayFile=Join-Path $tempRoot 'replay-synthetic.jsonl'
+    $replayTime=[datetime]::UtcNow
+    $eventText=New-TokenLine -Ts $replayTime.ToString('o') -UsedPct 95.0
+    $replayId='33333333-3333-4333-8333-333333333333'
+    [IO.File]::WriteAllText($replayFile,"initial"+[Environment]::NewLine,$utf8NoBom)
+    $oldCursor=Read-RolloutAppendedLines $replayFile -1
+    [IO.File]::AppendAllText($replayFile,$eventText+[Environment]::NewLine,$utf8NoBom)
+    $nextChunk=Read-RolloutAppendedLines $replayFile $oldCursor.NewOffset -PreviousStamp $oldCursor.Stamp
+    $evt=Inspect-RolloutLinesForQuotaTrigger $nextChunk.Lines $replayId 'Codex Desktop' $cfgLe10 $replayTime
+    $before=Test-WatcherShouldTriggerPipeline -Signal $evt -Config $cfgLe10 -NowUtc $replayTime -SeenDedupKeys $seen2 -LatchIsLocked $true -SwitchMutexBusy $true
+    Assert-True (!$before.ShouldTrigger -and $before.SkipReason -ceq 'SWITCH_PIPELINE_ALREADY_RUNNING') 'Busy owner with transient latch only defers'
+    $waiting=@{}
+    Assert-True (Set-CcWatcherDeferral $waiting $replayFile $evt $replayTime $before.SkipReason $oldCursor.NewOffset $oldCursor.Stamp) 'Queue actual synthetic event cursor'
+    $item=$waiting[$replayFile]
+    $deltaReplay=Read-RolloutAppendedLines $replayFile $item.Offset -PreviousStamp $item.Stamp
+    $againEvt=Inspect-RolloutLinesForQuotaTrigger $deltaReplay.Lines $replayId 'Codex Desktop' $cfgLe10 $replayTime.AddSeconds(3)
+    Assert-Equal $againEvt.DedupKey $evt.DedupKey 'Reopen proves same event'
+    Assert-True ((Test-WatcherShouldTriggerPipeline -Signal $againEvt -Config $cfgLe10 -NowUtc $replayTime.AddSeconds(3) -SeenDedupKeys $seen2).ShouldTrigger) 'Idle replay reaches eligibility'
+    Assert-True (!(Test-WatcherShouldTriggerPipeline -Signal $againEvt -Config $cfgLe10 -NowUtc $replayTime.AddSeconds(3) -SeenDedupKeys $seen2 -LatchIsLocked $true).ShouldTrigger) 'Persistent latch still wins'
+    Assert-True (!(Inspect-RolloutLinesForQuotaTrigger $deltaReplay.Lines $replayId 'Codex Desktop' $cfgLe10 $replayTime.AddSeconds(121)).Triggered) 'Old signal cannot revive'
+    $replaySummary=Get-CcPipelineSummary @('Status : BLOCKED','ReasonCode : CONCURRENT_RUN_BLOCKED','DetectedUnfinishedTaskCount : 0','ContinuationStatus : NOT_RUN','ResumedTaskCount : 0','ExternalTaskCount : 0','SkippedTaskCount : 0','UnverifiedTaskCount : 0')
+    Assert-True (Test-CcPipelineCollision 1 $replaySummary) 'Recognize complete summary after adding counters'
+    Assert-True (!(Test-CcPipelineCollision 1 ($replaySummary+' Status=BLOCKED'))) 'Multiple results never retried'
 
     Write-Output "ALL $($script:PassedAssertions) SCHEME-C CONFIG + REAL-TIME WATCHER + CONTROL CENTER ASSERTIONS PASSED (ISOLATED TEST ONLY; NO REAL CC SWITCH OR PROD SCHEDULE TOUCHED)."
     exit 0
