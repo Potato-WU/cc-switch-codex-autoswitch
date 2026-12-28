@@ -1143,7 +1143,6 @@ function Resolve-CcScopedInputStamp {
 
 function Resolve-CcLiveInputStamp {
     param(
-        [switch]$EnforceInputStamp,
         [long]$BaselineTick,
         [long]$PrevRawTick,
         [long]$CurrentRawTick,
@@ -1154,9 +1153,8 @@ function Resolve-CcLiveInputStamp {
         [int]$LastCursorPid,
         [int[]]$TargetPids
     )
-    if (-not $EnforceInputStamp) {
-        return $BaselineTick
-    }
+    # Never turn an unreadable, stale or interrupted sample into permission.
+    if (!$TargetPids -or $TargetPids -contains 0) { return -1L }
     if ($CurrentRawTick -ne $PrevRawTick -and
         ($ForegroundPid -ne $LastForegroundPid -or $CursorPid -ne $LastCursorPid)) {
         return -1L
@@ -1169,6 +1167,24 @@ function Resolve-CcLiveInputStamp {
         -ForegroundPid $ForegroundPid `
         -CursorPid $CursorPid `
         -TargetPids $TargetPids)
+}
+
+function Update-CcInputGuard([hashtable]$State,$Sample) {
+    # Keep a refusal sticky across all snapshots, readiness retries and rollback.
+    if ($State.ScopedInputTick -ne $State.BaselineInputTick) { return $State.ScopedInputTick }
+    $State.ScopedInputTick = -1L
+    if ($null -eq $Sample -or $null -eq $Sample.InputTick -or $State.RootPid -le 0) { return -1L }
+    $next = Resolve-CcLiveInputStamp `
+        -BaselineTick $State.BaselineInputTick -PrevRawTick $State.LastRawInputTick `
+        -CurrentRawTick $Sample.InputTick -LastScopedTick $State.BaselineInputTick `
+        -ForegroundPid $Sample.ForegroundPid -CursorPid $Sample.CursorPid `
+        -LastForegroundPid $State.LastForeground -LastCursorPid $State.LastCursor `
+        -TargetPids @([int]$State.RootPid)
+    $State.LastForeground   = $Sample.ForegroundPid
+    $State.LastCursor       = $Sample.CursorPid
+    $State.LastRawInputTick = $Sample.InputTick
+    $State.ScopedInputTick  = $next
+    return $next
 }
 
 function Get-CcExactTitle([string]$Title) {
@@ -1689,6 +1705,20 @@ namespace CcCodexDesktopUi {
     }
 }
 
+function Get-CcDesktopInputSample {
+    # Capture owners with the input clock. No text, window titles or key values.
+    try {
+        if (-not ('CcCodexDesktopUi.Win32' -as [type])) { Ensure-CodexDesktopUiWin32Helper }
+        $tick = [CcCodexDesktopUi.Win32]::ReadInputStamp()
+        $fg = [CcCodexDesktopUi.Win32]::GetForegroundPid()
+        $cursor = [CcCodexDesktopUi.Win32]::GetCursorWindowPid()
+        if ($tick -ge 0 -and $tick -eq [CcCodexDesktopUi.Win32]::ReadInputStamp()) {
+            return [pscustomobject]@{InputTick=$tick; ForegroundPid=$fg; CursorPid=$cursor}
+        }
+    } catch {}
+    return [pscustomobject]@{InputTick=-1L; ForegroundPid=0; CursorPid=0}
+}
+
 function Invoke-LiveCodexDesktopUiResume {
     param(
         [Parameter(Mandatory = $true)]$Task,
@@ -1697,11 +1727,17 @@ function Invoke-LiveCodexDesktopUiResume {
         [int]$VerifyStartTimeoutSec = 30,
         [int]$MaxContinueAttempts = 5,
         [switch]$RestoreWindowIfMinimized,
-        [AllowNull()]$DesktopLaunch = $null,
-        [switch]$EnforceInputStamp
+        [AllowNull()]$DesktopLaunch = $null
     )
 
     Ensure-CodexDesktopUiWin32Helper
+    # A caller with no launch context may still prove the editor by UUID.
+    # Never reset a supplied baseline to the current clock after waiting for UIA.
+    $initial = if ($null -ne $DesktopLaunch) { $DesktopLaunch } else { Get-CcDesktopInputSample }
+    if (!$initial.PSObject.Properties['InputTick'] -or $null -eq $initial.InputTick -or
+        [long]$initial.InputTick -lt 0) {
+        return [pscustomobject]@{ InvokedOk=$false; ReasonCode='DESKTOP_LAUNCH_OR_INPUT_CHANGED'; Detail='Input baseline unavailable.' }
+    }
 
     $pkgs = @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue)
     if ($pkgs.Count -ne 1) {
@@ -1765,9 +1801,7 @@ function Invoke-LiveCodexDesktopUiResume {
     # The compatibility path is available only to the caller that just relaunched this exact process.
     $deepLinkVerified = $deepLinkVerified -and $null -ne $DesktopLaunch
 
-    $baselineInputTick = if ($null -ne $DesktopLaunch -and $DesktopLaunch.PSObject.Properties['InputTick']) {
-        [long]$DesktopLaunch.InputTick
-    } else { [CcCodexDesktopUi.Win32]::ReadInputStamp() }
+    $baselineInputTick = [long]$initial.InputTick
     $stateBox = @{
         RenderHwnd        = $renderHwnd
         DeepLinkVerified  = $deepLinkVerified
@@ -1776,34 +1810,15 @@ function Invoke-LiveCodexDesktopUiResume {
         BaselineInputTick = $baselineInputTick
         LastRawInputTick  = $baselineInputTick
         ScopedInputTick   = $baselineInputTick
-        LastForeground    = [CcCodexDesktopUi.Win32]::GetForegroundPid()
-        LastCursor        = [CcCodexDesktopUi.Win32]::GetCursorWindowPid()
+        LastForeground    = if ($initial.PSObject.Properties['ForegroundPid']) { [int]$initial.ForegroundPid } else { 0 }
+        LastCursor        = if ($initial.PSObject.Properties['CursorPid']) { [int]$initial.CursorPid } else { 0 }
         Sidebar           = @{PinnedRow='';RevealTried=$false;Changed=$false;CanReveal=$true}
         LastEditEl        = $null
         LastSendBtnEl     = $null
     }
 
     $readScopedInput = {
-        if (-not $EnforceInputStamp) { return [long]$stateBox.BaselineInputTick }
-        $rawTick = [CcCodexDesktopUi.Win32]::ReadInputStamp()
-        $fgPid   = [CcCodexDesktopUi.Win32]::GetForegroundPid()
-        $curPid  = [CcCodexDesktopUi.Win32]::GetCursorWindowPid()
-        $nextScoped = Resolve-CcLiveInputStamp `
-            -EnforceInputStamp:$EnforceInputStamp `
-            -BaselineTick $stateBox.BaselineInputTick `
-            -PrevRawTick $stateBox.LastRawInputTick `
-            -CurrentRawTick $rawTick `
-            -LastScopedTick $stateBox.ScopedInputTick `
-            -ForegroundPid $fgPid `
-            -CursorPid $curPid `
-            -LastForegroundPid $stateBox.LastForeground `
-            -LastCursorPid $stateBox.LastCursor `
-            -TargetPids @([int]$stateBox.RootPid)
-        $stateBox.LastForeground   = $fgPid
-        $stateBox.LastCursor       = $curPid
-        $stateBox.LastRawInputTick = $rawTick
-        $stateBox.ScopedInputTick  = $nextScoped
-        return $nextScoped
+        return Update-CcInputGuard -State $stateBox -Sample (Get-CcDesktopInputSample)
     }
 
     $titleUniqueFn = Get-Command Test-CodexThreadTitleUniqueInIndex -CommandType Function

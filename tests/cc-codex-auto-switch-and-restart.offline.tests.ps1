@@ -138,7 +138,8 @@ try {
             }.GetNewClosure())
             CodexTreeProvider = ({
                 return [pscustomobject]@{
-                    DesktopRunning = $state.DesktopRunning
+                DesktopRunning = $state.DesktopRunning
+                CreatedUtc = [datetime]'2026-01-01T00:00:00Z'
                     RootPid        = if ($state.DesktopRunning) { 13500 } else { 0 }
                     ExpectedExe    = $state.FakeExe
                     Aumid          = $state.FakeAumid
@@ -951,6 +952,10 @@ try {
     Assert-Equal (Get-CcQuotaFailureCode 'WINDOW_ERROR:CC Switch Tauri Window is not visible.') 'CC_SWITCH_HIDDEN' 'Safe hidden status'
     Assert-Equal (Get-CcQuotaFailureCode 'WINDOW_ERROR:Expected exactly one cc-switch process (found 0).') 'CC_SWITCH_NOT_RUNNING' 'Separate absence from hidden'
     Assert-Equal (Get-CcQuotaFailureCode 'PAGE_ERROR:unavailable') 'CODEX_PAGE_UNPROVEN' 'Safe page status'
+    Assert-Equal (Get-CcQuotaFailureCode 'An edit dialog/form is open') 'CODEX_EDIT_DIALOG_OPEN' 'Differentiate an unsafe modal'
+    Assert-Equal (Get-CcQuotaFailureCode 'Timed out waiting for Codex card list page.') 'CODEX_PAGE_TIMEOUT' 'Separate readiness timeout'
+    Assert-Equal (Get-CcQuotaFailureCode 'PAGE_ERROR:Ambiguous card page.') 'CODEX_PAGE_AMBIGUOUS' 'Ambiguity does not masquerade as slow loading'
+    Assert-Equal (Get-CcQuotaFailureCode 'PAGE_ERROR:Codex button changed.') 'CODEX_PAGE_CHANGED' 'Unstable control has its own safe code'
     Assert-Equal (Get-CcQuotaFailureCode 'Could not observe active quota refresh start and complete') 'ACTIVE_REFRESH_UNVERIFIED' 'Safe refresh status'
     Assert-Equal (Get-CcQuotaFailureCode 'unrecognized simulated output') 'ACTIVE_QUOTA_CHECK_FAILED' 'No free text diagnostic'
 
@@ -1039,6 +1044,112 @@ try {
     Assert-Equal $waitOrigOk.RootPid 310102 'Original root verified after child exit'
     Assert-ThrowsContaining { Wait-CcTrustedDesktopTree -ReadTree { $driftTree } -Install $instLoc -Attempts 2 -DelayMs 0 -ExpectedOriginal $idleTree } 'DESKTOP_IDENTITY_CHANGED' 'Post-switch restart rejects drifted root immediately'
     Assert-ThrowsContaining { Wait-CcTrustedDesktopTree -ReadTree { $busyTree } -Install $instLoc -Attempts 2 -DelayMs 0 -ExpectedOriginal $idleTree } 'DESKTOP_EXTERNAL_CHILD_BUSY:An external child remained active before restart.' 'Post-switch restart reports persistent external child'
+
+    # A transient CIM omission must neither authorize a blind switch nor be permanent.
+    $missingTree = $busyTree.PSObject.Copy()
+    $missingTree.TreePaths = @{310102=$rootExe;310103=''}
+    $countMissing = @{N=0}
+    $waited=Wait-CcTrustedDesktopTree { $countMissing.N++; if ($countMissing.N -lt 3) { $missingTree } else { $idleTree } } $instLoc 5 0
+    Assert-Equal $countMissing.N 3 'Refresh the full tree when a child path was unavailable'
+    Assert-Equal $waited.TreePids.Count 1 'Only the new snapshot permits continuation'
+    $countMissing.N=0
+    Assert-ThrowsContaining { Wait-CcTrustedDesktopTree { $countMissing.N++; $missingTree } $instLoc 5 0 } 'DESKTOP_CHILD_PATH_UNAVAILABLE' 'Bounded lookup never trusts a missing path'
+    Assert-Equal $countMissing.N 5 'Missing path attempts are bounded'
+    Assert-ThrowsContaining { Wait-CcTrustedDesktopTree { $missingTree } $instLoc 2 0 $idleTree } 'DESKTOP_CHILD_PATH_UNAVAILABLE' 'Also block after switch when evidence stays unavailable'
+    $countMissing.N=0
+    Assert-ThrowsContaining { Wait-CcTrustedDesktopTree { $countMissing.N++; if ($countMissing.N -eq 1) {$missingTree} else {$driftTree} } $instLoc 5 0 } 'DESKTOP_IDENTITY_CHANGED' 'Do not inherit a changed root on a retry'
+    $malformedTree=$missingTree.PSObject.Copy()
+    $malformedTree.TreePaths=@{310102=$rootExe;310103=($instLoc+'\app\..\unknown.exe')}
+    $countMissing.N=0
+    Assert-ThrowsContaining { Wait-CcTrustedDesktopTree { $countMissing.N++; $malformedTree } $instLoc 5 0 } 'DESKTOP_MEMBER_PATH_INVALID' 'Invalid paths never use the missing path fallback'
+    Assert-Equal $countMissing.N 1 'Invalid path rejected immediately'
+    $timeGone=$busyTree.PSObject.Copy();$timeGone.TreeCreatedUtcMap=@{310102=$t0}
+    Assert-ThrowsContaining { Wait-CcTrustedDesktopTree { $timeGone } $instLoc 2 0 } 'MISSING_PROCESS_IDENTITY' 'Creation time remains mandatory'
+    $preflightArgs.CodexTreeProvider={ Wait-CcTrustedDesktopTree { $missingTree } $instLoc 2 0 }
+    $blockedMissing = Invoke-AutoSwitchAndRestartCore @preflightArgs
+    Assert-Equal $blockedMissing.ReasonCode 'DESKTOP_CHILD_PATH_UNAVAILABLE' 'Actionable diagnostic before switch'
+    Assert-Equal $preflight.State.SwitchCalls 0 'No switch after failed metadata retries'
+    Assert-Equal $preflight.State.RestartCalls 0 'No restart after failed metadata retries'
+    Assert-True (!(Test-Path -LiteralPath $preflightArgs.LatchFilePath)) 'Metadata preflight never writes a switch latch'
+
+    # No live process access. Provide all fallback evidence through a mock.
+    $sidLocal=[Diagnostics.Process]::GetCurrentProcess().SessionId
+    $fixtureRoot=[pscustomobject]@{ProcessId=401001;ParentProcessId=0;SessionId=$sidLocal;Name='ChatGPT.exe'
+        CreationDate=$t0;ExecutablePath=$rootExe;CommandLine='mock'}
+    $fixtureChild=[pscustomobject]@{ProcessId=401002;ParentProcessId=401001;SessionId=$sidLocal;Name='node.exe'
+        CreationDate=$t0.AddSeconds(3);ExecutablePath='';CommandLine='mock'}
+    $probeEvidence=[pscustomobject]@{ProcessId=401002;SessionId=$sidLocal;CreatedUtc=$fixtureChild.CreationDate;Path=$auxNode}
+    $evState=@{Count=0}
+    $fakeProbe={param($id) $evState.Count++;$probeEvidence}
+    $observed=Resolve-CodexDesktopTargetTree @($fixtureRoot,$fixtureChild) $instLoc 'mock' $fakeProbe
+    Assert-Equal $evState.Count 1 'One second-source read for one blank image'
+    Assert-Equal $observed.TreePaths[401002] $auxNode 'Same PID, time, session and filename recovered'
+    Assert-CcDesktopTreePaths $observed $instLoc
+    foreach($failure in @('pid','session','timestamp','filename','unknownCommand','missing','exception','duplicate')) {
+        $badProbe=$probeEvidence.PSObject.Copy(); $probeChild=$fixtureChild.PSObject.Copy()
+        switch($failure) {
+            'pid' {$badProbe.ProcessId++}
+            'session' {$badProbe.SessionId++}
+            'timestamp' {$badProbe.CreatedUtc=$badProbe.CreatedUtc.AddMilliseconds(1)}
+            'filename' {$badProbe.Path='C:\Mock\other.exe'}
+            'unknownCommand' {$probeChild.CommandLine=''}
+            'missing' {$badProbe=$null}
+            'duplicate' {$badProbe=@($badProbe,$badProbe)}
+        }
+        $badTree=Resolve-CodexDesktopTargetTree @($fixtureRoot,$probeChild) $instLoc 'mock' { if ($failure -eq 'exception') {throw 'mock'}; $badProbe }
+        Assert-Equal $badTree.TreePaths[401002] '' "Fallback refused: $failure"
+        Assert-ThrowsContaining { Assert-CcDesktopTreePaths $badTree $instLoc } 'DESKTOP_CHILD_PATH_UNAVAILABLE' "No trust after failed evidence: $failure"
+    }
+    $foreignEvidence=$probeEvidence.PSObject.Copy();$foreignEvidence.Path='C:\Mock\node.exe'
+    $foreignTree=Resolve-CodexDesktopTargetTree @($fixtureRoot,$fixtureChild) $instLoc 'mock' {$foreignEvidence}
+    Assert-ThrowsContaining { Assert-CcDesktopTreePaths $foreignTree $instLoc } 'DESKTOP_MEMBER_IDENTITY_CHANGED' 'A recovered path still needs the exact allowlist'
+    $emptyRoot=$fixtureRoot.PSObject.Copy();$emptyRoot.ExecutablePath=''
+    Assert-ThrowsContaining { Resolve-CodexDesktopTargetTree @($emptyRoot) $instLoc 'mock' $fakeProbe } 'DESKTOP_ROOT_PATH_UNAVAILABLE' 'Unknown root cannot look like a stopped Desktop'
+    $oldChild=$fixtureChild.PSObject.Copy(); $oldChild.CreationDate=$t0.AddSeconds(-5)
+    $olderLeaf=$oldChild.PSObject.Copy();$olderLeaf.ProcessId=401003;$olderLeaf.ParentProcessId=401002
+    $evState.Count=0
+    $unrelated=Resolve-CodexDesktopTargetTree @($fixtureRoot,$oldChild,$olderLeaf) $instLoc 'mock' $fakeProbe
+    Assert-Equal $unrelated.TreePids.Count 1 'A stale parent PID must not capture an older unrelated process tree'
+    Assert-Equal $evState.Count 0 'Never inspect the path of an unrelated old subtree'
+    Assert-True (!(Test-CcPredatesParent $t0 $t0)) 'Equal timestamps do not exclude a child'
+    Assert-True (!(Test-CcPredatesParent $t0.AddTicks(-5) $t0)) 'Sub-millisecond differences remain ambiguous'
+    Assert-True (!(Test-CcPredatesParent $null $t0)) 'Missing timestamps are not proof of a stale edge'
+    $protectedUnknown=$fixtureChild.PSObject.Copy();$protectedUnknown.Name='extension-host.exe'
+    Assert-ThrowsContaining { Resolve-CodexDesktopTargetTree @($fixtureRoot,$protectedUnknown) $instLoc 'mock' $fakeProbe } 'PROTECTED_PROCESS_OVERLAP' 'Protection has priority over secondary path evidence'
+    Assert-Equal $evState.Count 0 'No fallback for a known protected process'
+    Assert-True ($null -ne (Get-Command Get-CcDesktopInputSample -CommandType Function -ErrorAction Stop)) 'Input sampler exported to the restart pipeline'
+
+    foreach ($variantTree in @('exit','changedStart','lateChild','unknownFailure','appeared')) {
+        $xTree=@{Count=0}
+        $treeMock=New-DefaultMocks -ActivePct 5
+        $treeArgs=@{Apply=$true;UnattendedAutoSwitch=$true;LatchFilePath=(New-TempLatch)}
+        foreach($prop in $treeMock.PSObject.Properties) { if($prop.Name.EndsWith('Provider')) { $treeArgs[$prop.Name]=$prop.Value } }
+        $treeArgs.CodexTreeProvider={
+            $xTree.Count++
+            if($xTree.Count -eq 1){
+                if($variantTree -eq 'appeared'){return [pscustomobject]@{DesktopRunning=$false;RootPid=0;TreePids=@();Aumid='mock'}}
+                return $idleTree
+            }
+            switch($variantTree){
+                'exit' {return [pscustomobject]@{DesktopRunning=$false}}
+                'changedStart' {return $driftTree}
+                'lateChild' {throw 'DESKTOP_CHILD_PATH_UNAVAILABLE:synthetic'}
+                'unknownFailure' {throw 'untrusted input'}
+                'appeared' {return $idleTree}
+            }
+        }
+        $blockedTree=Invoke-AutoSwitchAndRestartCore @treeArgs
+        $treeCode=switch ($variantTree) {
+            'lateChild' {'DESKTOP_CHILD_PATH_UNAVAILABLE'}
+            'unknownFailure' {'DESKTOP_RECHECK_FAILED'}
+            default {'DESKTOP_IDENTITY_CHANGED'}
+        }
+        Assert-Equal $xTree.Count 2 "Two tree reads before a switch: $variantTree"
+        Assert-Equal $blockedTree.ReasonCode $treeCode "Safe desktop drift code: $variantTree"
+        Assert-Equal $treeMock.State.SwitchCalls 0 "No switch on drift: $variantTree"
+        Assert-Equal $treeMock.State.RestartCalls 0 "No restart on drift: $variantTree"
+        Assert-True (!(Test-Path -LiteralPath $treeArgs.LatchFilePath)) "No latch on drift: $variantTree"
+    }
 
     Write-Output "ALL $($script:PassedAssertions) AUTO-SWITCH-AND-RESTART PIPELINE OFFLINE SYNTHETIC ASSERTIONS PASSED (OFFLINE SYNTHETIC TEST ONLY; NO REAL CC SWITCH OR CODEX TOUCHED)."
     exit 0

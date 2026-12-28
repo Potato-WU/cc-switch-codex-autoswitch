@@ -250,11 +250,18 @@ function Assert-CcDesktopTreePaths {
     if (!$Tree.DesktopRunning) { return }
     $appPrefix = $ExpectedInstallLocation.TrimEnd('\') + '\app\'
     foreach ($tp in $Tree.TreePids) {
-        if (!$Tree.TreePaths.ContainsKey($tp) -or !$Tree.TreeCreatedUtcMap.ContainsKey($tp)) {
+        if (!$Tree.TreePaths.ContainsKey($tp) -or !$Tree.TreeCreatedUtcMap.ContainsKey($tp) -or
+            $Tree.TreeCreatedUtcMap[$tp] -isnot [datetime]) {
             throw 'MISSING_PROCESS_IDENTITY:Cannot verify a desktop tree member before restart.'
         }
         $path = [string]$Tree.TreePaths[$tp]
-        if ([string]::IsNullOrWhiteSpace($path) -or $path.Contains('..')) { throw 'DESKTOP_MEMBER_IDENTITY_CHANGED:Invalid member path.' }
+        if ([string]::IsNullOrWhiteSpace($path)) {
+            if ($tp -eq $Tree.RootPid) { throw 'DESKTOP_IDENTITY_CHANGED:Missing root path.' }
+            throw 'DESKTOP_CHILD_PATH_UNAVAILABLE:Child image path could not be established.'
+        }
+        if ($path.Contains('..') -or $path -cne $path.Trim()) {
+            throw 'DESKTOP_MEMBER_PATH_INVALID:Invalid member path.'
+        }
         if ($tp -eq $Tree.RootPid) {
             if (![string]::Equals($path, $Tree.ExpectedExe, [StringComparison]::OrdinalIgnoreCase)) { throw 'DESKTOP_IDENTITY_CHANGED:Unexpected root path.' }
             continue
@@ -300,7 +307,11 @@ function Get-CcQuotaFailureCode([string]$Message) {
         '^WINDOW_ERROR:.*not visible' { return 'CC_SWITCH_HIDDEN' }
         '^WINDOW_ERROR:.*minimized' { return 'CC_SWITCH_MINIMIZED' }
         '^WINDOW_ERROR:' { return 'CC_SWITCH_WINDOW_UNPROVEN' }
-        '^(PAGE_ERROR:|Timed out waiting for Codex card|An edit dialog|Cannot uniquely locate Codex)' { return 'CODEX_PAGE_UNPROVEN' }
+        '^(PAGE_ERROR:An edit|An edit dialog)' { return 'CODEX_EDIT_DIALOG_OPEN' }
+        '^Timed out waiting for Codex card' { return 'CODEX_PAGE_TIMEOUT' }
+        '^PAGE_ERROR:Ambiguous card page' { return 'CODEX_PAGE_AMBIGUOUS' }
+        '^PAGE_ERROR:(Navigation changed|Codex button changed|Codex card page is no longer active)' { return 'CODEX_PAGE_CHANGED' }
+        '^(PAGE_ERROR:|Cannot uniquely locate Codex)' { return 'CODEX_PAGE_UNPROVEN' }
         '^(QUOTA_IDENTITY_CHANGED|Active Codex card does not expose)' { return 'ACTIVE_ACCOUNT_UNPROVEN' }
         '^(QUOTA_PARSE_ERROR:|Cannot uniquely identify active card five-hour)' { return 'ACTIVE_QUOTA_LABEL_UNPROVEN' }
         '^(Could not observe active quota|Active card five-hour quota button remained disabled)' { return 'ACTIVE_REFRESH_UNVERIFIED' }
@@ -371,7 +382,13 @@ function Wait-CcTrustedDesktopTree {
             Assert-CcDesktopTreePaths -Tree $tree -ExpectedInstallLocation $Install
             return $tree
         } catch {
-            if ($_.Exception.Message -cne 'DESKTOP_MEMBER_IDENTITY_CHANGED:Untrusted child executable. Restart refused.') { throw }
+            # Re-read the entire tree, never erase an unknown child from the snapshot.
+            $reason = $_.Exception.Message.Split(':')[0]
+            if ($reason -cnotin @('MISSING_PROCESS_IDENTITY','DESKTOP_CHILD_PATH_UNAVAILABLE',
+                'DESKTOP_MEMBER_IDENTITY_CHANGED')) { throw }
+            if ($reason -ceq 'DESKTOP_MEMBER_IDENTITY_CHANGED' -and
+                $_.Exception.Message -cne 'DESKTOP_MEMBER_IDENTITY_CHANGED:Untrusted child executable. Restart refused.') { throw }
+            if ($i -eq ($Attempts - 1) -and $reason -cne 'DESKTOP_MEMBER_IDENTITY_CHANGED') { throw }
             if ($null -eq $first) { $first=$tree }
         }
     }
@@ -482,11 +499,60 @@ function Clear-AutoSwitchLatchFile {
     }
 }
 
+function Test-CcPredatesParent($ChildCreated,$ParentCreated) {
+    # ParentProcessId survives the parent's exit. A later owner of that PID is
+    # unrelated. Do not discard an ambiguous edge or a missing creation time.
+    if ($ChildCreated -isnot [datetime] -or $ParentCreated -isnot [datetime]) { return $false }
+    $childUtc = $ChildCreated.ToUniversalTime()
+    $parentUtc = $ParentCreated.ToUniversalTime()
+    return ($childUtc -gt [datetime]::MinValue -and ($parentUtc - $childUtc).Ticks -ge 10000L)
+}
+
+function Get-CcLiveMemberEvidence([int]$MemberId) {
+    $handleOwner = $null
+    try {
+        $handleOwner = [Diagnostics.Process]::GetProcessById($MemberId)
+        [void]$handleOwner.Handle
+        $evidence = [pscustomobject]@{
+            ProcessId = $handleOwner.Id
+            CreatedUtc = $handleOwner.StartTime.ToUniversalTime()
+            SessionId = $handleOwner.SessionId
+            Path = [string]$handleOwner.Path
+        }
+        if (!$handleOwner.HasExited) { return $evidence }
+    } catch {
+        # A disappearing or inaccessible image requires another full snapshot.
+    } finally {
+        if ($null -ne $handleOwner) { $handleOwner.Dispose() }
+    }
+}
+
+function Resolve-CcMissingMemberPath($Member,[int]$SessionId,[scriptblock]$ReadEvidence) {
+    # This is only a second source for a missing CIM path. The caller still
+    # applies the path allowlist and pins the live process again before close.
+    $memberId = [int]$Member.ProcessId
+    if ($memberId -le 0 -or $memberId -eq $PID -or $null -eq $ReadEvidence -or
+        !$Member.PSObject.Properties['SessionId'] -or $null -eq $Member.SessionId -or
+        [int]$Member.SessionId -ne $SessionId -or $Member.CreationDate -isnot [datetime]) { return '' }
+    try {
+        $probe = & $ReadEvidence $memberId
+        if ($null -eq $probe -or $probe -is [array] -or $probe.ProcessId -ne $memberId -or
+            $probe.SessionId -ne $SessionId -or $probe.CreatedUtc -isnot [datetime] -or
+            !(Test-CcExactCimTimestampMatch $probe.CreatedUtc $Member.CreationDate)) { return '' }
+        $image = [string]$probe.Path
+        if (!$image -or [IO.Path]::GetFileName($image) -ine [string]$Member.Name) { return '' }
+        if ([string]::IsNullOrWhiteSpace([string]$Member.CommandLine) -and
+            !(Test-CcSystemConsoleHostPath $image)) { return '' }
+        return $image
+    } catch { return '' }
+}
+
 function Resolve-CodexDesktopTargetTree {
     param(
         [AllowEmptyCollection()][object[]]$AllProcesses = @(),
         [Parameter(Mandatory = $true)][string]$ExpectedInstallLocation,
-        [Parameter(Mandatory = $true)][string]$ExpectedAumid
+        [Parameter(Mandatory = $true)][string]$ExpectedAumid,
+        [AllowNull()][scriptblock]$ReadMemberEvidence = $null
     )
 
     if ([string]::IsNullOrWhiteSpace($ExpectedInstallLocation) -or [string]::IsNullOrWhiteSpace($ExpectedAumid)) {
@@ -495,6 +561,7 @@ function Resolve-CodexDesktopTargetTree {
 
     $expectedExe = Join-Path (Join-Path $ExpectedInstallLocation 'app') 'ChatGPT.exe'
     $byPid = @{}
+    $thisSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
     foreach ($p in @($AllProcesses)) {
         if ($null -eq $p) { continue }
         $byPid[[int]$p.ProcessId] = $p
@@ -540,6 +607,11 @@ function Resolve-CodexDesktopTargetTree {
     $roots = New-Object 'System.Collections.Generic.List[object]'
     foreach ($p in @($AllProcesses)) {
         if ($null -eq $p) { continue }
+        if ($p.Name -ieq 'ChatGPT.exe' -and [string]::IsNullOrWhiteSpace([string]$p.ExecutablePath) -and
+            $p.PSObject.Properties['SessionId'] -and $p.SessionId -eq $thisSession -and
+            [string]$p.CommandLine -notmatch '--type=') {
+            throw 'DESKTOP_ROOT_PATH_UNAVAILABLE:Cannot exclude an unidentified desktop root.'
+        }
         if ([string]$p.ExecutablePath -ieq $expectedExe -and [string]::IsNullOrWhiteSpace([string]$p.CommandLine)) { throw 'DESKTOP_COMMAND_UNAVAILABLE' }
         if ([string]$p.ExecutablePath -ieq $expectedExe -and ([string]$p.CommandLine -notmatch '--type=')) {
             $roots.Add($p)
@@ -574,9 +646,11 @@ function Resolve-CodexDesktopTargetTree {
         $cur = $queue.Dequeue()
         foreach ($p in @($AllProcesses)) {
             if ($null -eq $p) { continue }
-            if ([int]$p.ParentProcessId -eq $cur -and $treeSet.Add([int]$p.ProcessId)) {
-                $queue.Enqueue([int]$p.ProcessId)
-            }
+            if ([int]$p.ParentProcessId -ne $cur) { continue }
+            $parent = $byPid[$cur]
+            if ($parent.PSObject.Properties['CreationDate'] -and $p.PSObject.Properties['CreationDate'] -and
+                (Test-CcPredatesParent $p.CreationDate $parent.CreationDate)) { continue }
+            if ($treeSet.Add([int]$p.ProcessId)) { $queue.Enqueue([int]$p.ProcessId) }
         }
     }
 
@@ -593,7 +667,11 @@ function Resolve-CodexDesktopTargetTree {
         $pidInt = [int]$p.ProcessId
         if ($treeSet.Contains($pidInt) -and $p.PSObject.Properties['CreationDate'] -and $p.CreationDate) {
             $treeCreatedMap[$pidInt] = ([datetime]$p.CreationDate).ToUniversalTime()
-            $treePaths[$pidInt] = [string]$p.ExecutablePath
+            $image = [string]$p.ExecutablePath
+            if ($pidInt -ne $rootPid -and [string]::IsNullOrWhiteSpace($image) -and $null -ne $ReadMemberEvidence) {
+                $image = Resolve-CcMissingMemberPath $p $thisSession $ReadMemberEvidence
+            }
+            $treePaths[$pidInt] = $image
         }
     }
 
@@ -986,6 +1064,26 @@ function Invoke-AutoSwitchAndRestartCore {
                 -CodexOldRootPid $oldRootPid `
                 -CodexOldTreeCount $oldTreeCount `
                 -CodexAumid $aumid
+        }
+    }
+
+    # Confirmation and task scans can take seconds. Check the original Desktop
+    # again before the final UI/task snapshots and before writing any switch latch.
+    if (!$SkipRestart) {
+        try {
+            $freshDesktop = & $CodexTreeProvider
+            if ($null -eq $freshDesktop -or $freshDesktop.DesktopRunning -ne $codexTree.DesktopRunning) {
+                throw 'DESKTOP_IDENTITY_CHANGED'
+            }
+            if ($codexTree.DesktopRunning) { Assert-CcOriginalDesktop $codexTree $freshDesktop }
+        } catch {
+            $reason = $_.Exception.Message.Split(':')[0]
+            if ($reason -cnotin @('DESKTOP_IDENTITY_CHANGED','DESKTOP_EXTERNAL_CHILD_BUSY',
+                'DESKTOP_CHILD_PATH_UNAVAILABLE','DESKTOP_MEMBER_PATH_INVALID','MISSING_PROCESS_IDENTITY',
+                'DESKTOP_ROOT_PATH_UNAVAILABLE','PROTECTED_PROCESS_OVERLAP','AMBIGUOUS_CODEX_DESKTOP_ROOTS')) {
+                $reason = 'DESKTOP_RECHECK_FAILED'
+            }
+            return New-PipelineResult -Status 'ABORTED' -ReasonCode $reason -Detail 'Desktop recheck failed before switch.'
         }
     }
 
@@ -1393,7 +1491,7 @@ $continuationScriptPath = Join-Path $PSScriptRoot 'cc-codex-task-continuation.ps
 $taskLib = New-Module -ArgumentList $continuationScriptPath -ScriptBlock {
     param($source)
     . $source -LoadFunctionsOnly
-    Export-ModuleMember -Function Test-CcTurnProgress,Test-CcExecContext,Find-InterruptedCodexDesktopTasks,Invoke-CodexTaskContinuationCore,Invoke-LiveCodexResumeExecutor,Get-CodexRolloutLifecycleState
+    Export-ModuleMember -Function Test-CcTurnProgress,Test-CcExecContext,Find-InterruptedCodexDesktopTasks,Invoke-CodexTaskContinuationCore,Invoke-LiveCodexResumeExecutor,Get-CodexRolloutLifecycleState,Get-CcDesktopInputSample
 }
 Import-Module $taskLib -Scope Local -DisableNameChecking
 if ($LoadFunctionsOnly) { return }
@@ -1457,13 +1555,6 @@ namespace CcAutoChain
 
     public static class Win32
     {
-        [StructLayout(LayoutKind.Sequential)] private struct InputInfo { public uint Size; public uint Tick; }
-        [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref InputInfo info);
-        public static long ReadInputStamp() {
-            var info = new InputInfo { Size = (uint)Marshal.SizeOf(typeof(InputInfo)) };
-            if (!GetLastInputInfo(ref info)) return -1L;
-            return (long)info.Tick;
-        }
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -1801,7 +1892,8 @@ try {
         $pkgInfo = Get-OpenAICodexPackageInfo
         $readDesktop = {
             $allProcs = @(Get-CimInstance Win32_Process)
-            return Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid
+            return Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid `
+                -ReadMemberEvidence { param($id) Get-CcLiveMemberEvidence $id }
         }
         return Wait-CcTrustedDesktopTree -ReadTree $readDesktop -Install $pkgInfo.InstallLocation
     }
@@ -1892,7 +1984,8 @@ try {
         $pkgInfo = Get-OpenAICodexPackageInfo
         $readLiveTree = {
             $allProcs = @(Get-CimInstance Win32_Process)
-            return Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid
+            return Resolve-CodexDesktopTargetTree -AllProcesses $allProcs -ExpectedInstallLocation $pkgInfo.InstallLocation -ExpectedAumid $pkgInfo.Aumid `
+                -ReadMemberEvidence { param($id) Get-CcLiveMemberEvidence $id }
         }
         $liveTree = Wait-CcTrustedDesktopTree -ReadTree $readLiveTree -Install $pkgInfo.InstallLocation -ExpectedOriginal $initialTree
         $rootPid = [int]$liveTree.RootPid
@@ -1969,7 +2062,8 @@ try {
             $remaining = @(Get-CimInstance Win32_Process)
             $survivors = @($remaining | Where-Object {
                 $_.ExecutablePath -ieq $liveTree.ExpectedExe -or
-                ($treePids -contains [int]$_.ParentProcessId -and $protPids -notcontains [int]$_.ProcessId)
+                ($treePids -contains [int]$_.ParentProcessId -and $protPids -notcontains [int]$_.ProcessId -and
+                 !(Test-CcPredatesParent $_.CreationDate $liveTree.TreeCreatedUtcMap[[int]$_.ParentProcessId]))
             })
             if (!$survivors.Count) { break }
             Start-Sleep -Milliseconds 250
@@ -1990,7 +2084,9 @@ try {
             $firstTid = [string](@($preTasksForEarlyResume)[0].ThreadId)
             $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\chatgpt-desktop.exe'
             if ($firstTid -cmatch '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' -and (Test-Path -LiteralPath $aliasPath -PathType Leaf)) {
-                $launchInput = [CcAutoChain.Win32]::ReadInputStamp()
+                # Bind the first input check to the owners before launch. Never delay
+                # reopening Desktop on a failed sample, but do block automatic input.
+                $launchInput = Get-CcDesktopInputSample
                 $launchTime = [datetime]::UtcNow
                 Start-Process -FilePath $aliasPath -ArgumentList @('--single-argument', ("codex://threads/" + $firstTid))
                 $launchedViaDeepLink = $true
@@ -2038,9 +2134,11 @@ try {
         })
         if ($newTree.RootPid -ne $newRootPid -or $servers.Count -ne 1 -or $newTree.CreatedUtc -le $liveTree.CreatedUtc) { throw 'DESKTOP_SERVER_UNVERIFIED' }
         $launch = $null
-        if ($launchedViaDeepLink -and $launchInput -ge 0 -and $newTree.CreatedUtc -ge $launchTime.AddMilliseconds(-1)) {
+        if ($launchedViaDeepLink) {
             $launch = [pscustomobject]@{ RootPid=$newRootPid; CreatedUtc=$newTree.CreatedUtc
-                InputTick=$launchInput; ThreadId=$firstTid; RequestedUtc=$launchTime }
+                InputTick=$launchInput.InputTick; ForegroundPid=$launchInput.ForegroundPid
+                CursorPid=$launchInput.CursorPid; ThreadId=$firstTid; RequestedUtc=$launchTime }
+            if ($newTree.CreatedUtc -lt $launchTime.AddMilliseconds(-1)) { $launch.InputTick = -1L }
         }
         return [pscustomobject]@{ RestartVerified=$true; NewRootPid=$newRootPid; ReasonCode='OK'; Detail='Desktop restart verified.'
             EarlyContinuationResult=$earlyContRes; DesktopLaunch=$launch }

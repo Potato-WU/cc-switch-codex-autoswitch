@@ -916,12 +916,65 @@ try {
     }
     Assert-Equal (Resolve-CcScopedInputStamp 100 150 200 -1 5001 5002 @(500)) -1L 'Uncertain input remains blocked'
     Assert-Equal (Resolve-CcScopedInputStamp 100 150 100 100 5001 5002 @(500)) -1L 'Clock wrap cannot restore authorization'
-    Assert-Equal (Resolve-CcLiveInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 500 -CursorPid 888 -LastForegroundPid 500 -LastCursorPid 888 -TargetPids @(500)) 100L 'Default live input stamp ignores tick advance while Codex foreground'
-    Assert-Equal (Resolve-CcLiveInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 500 -CursorPid 500 -LastForegroundPid 999 -LastCursorPid 888 -TargetPids @(500)) 100L 'Default live input stamp ignores launch/focus PID change'
-    Assert-Equal (Resolve-CcLiveInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 0 -CursorPid 0 -LastForegroundPid 0 -LastCursorPid 0 -TargetPids @(500)) 100L 'Default live input stamp ignores unknown owner'
-    Assert-Equal (Resolve-CcLiveInputStamp -EnforceInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 500 -CursorPid 888 -LastForegroundPid 999 -LastCursorPid 888 -TargetPids @(500)) -1L 'Strict EnforceInputStamp blocks on ownership shift'
-    Assert-Equal (Resolve-CcLiveInputStamp -EnforceInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 500 -CursorPid 888 -LastForegroundPid 500 -LastCursorPid 888 -TargetPids @(500)) 150L 'Strict EnforceInputStamp blocks on foreground Codex input'
-    Assert-Equal (Resolve-CcLiveInputStamp -EnforceInputStamp -BaselineTick 100 -PrevRawTick 100 -CurrentRawTick 150 -LastScopedTick 100 -ForegroundPid 999 -CursorPid 888 -LastForegroundPid 999 -LastCursorPid 888 -TargetPids @(500)) 100L 'Strict EnforceInputStamp keeps baseline on stable other-app input'
+    # Exercise the same mandatory guard as the live path, with synthetic samples only.
+    Assert-True (!(Get-Command Invoke-LiveCodexDesktopUiResume).Parameters.ContainsKey('EnforceInputStamp')) 'Live sender has no opt-out'
+    Assert-True (!(Get-Command Resolve-CcLiveInputStamp).Parameters.ContainsKey('EnforceInputStamp')) 'Input samples cannot be bypassed'
+    foreach ($row in @(
+        @('target',500,888,500,888,150,150),
+        @('cursor',777,500,777,500,150,150),
+        @('unknown',0,0,0,0,150,-1),
+        @('focusChange',999,888,500,888,150,-1),
+        @('cursorChange',777,888,777,999,150,-1),
+        @('launchGap',0,0,777,888,150,-1),
+        @('otherStable',777,888,777,888,150,100),
+        @('noInput',777,888,500,888,100,100),
+        @('tickFailure',777,888,777,888,-1,-1),
+        @('wrap',777,888,777,888,99,-1)
+    )) {
+        $guard = @{RootPid=500; BaselineInputTick=100L; LastRawInputTick=100L; ScopedInputTick=100L
+            LastForeground=$row[1];LastCursor=$row[2]}
+        $sample = [pscustomobject]@{InputTick=$row[5];ForegroundPid=$row[3];CursorPid=$row[4]}
+        $got = Update-CcInputGuard $guard $sample
+        Assert-Equal $got ([long]$row[6]) "Mandatory guard: $($row[0])"
+        if ($got -ne 100) {
+            $later = [pscustomobject]@{InputTick=200L;ForegroundPid=777;CursorPid=888}
+            Assert-Equal (Update-CcInputGuard $guard $later) $got 'An unsafe observation is sticky'
+        }
+    }
+    $guard = @{RootPid=500; BaselineInputTick=100L; LastRawInputTick=100L; ScopedInputTick=100L
+        LastForeground=777;LastCursor=888}
+    Assert-Equal (Update-CcInputGuard $guard $null) -1L 'Missing sample blocked'
+    Assert-Equal (Update-CcInputGuard $guard ([pscustomobject]@{InputTick=100L;ForegroundPid=777;CursorPid=888})) -1L 'Missing sample remains blocked'
+
+    foreach ($scenario in @('before','after','final','unknown','ownerChange','outside')) {
+        $guardState = @{RootPid=500; BaselineInputTick=100L; LastRawInputTick=100L; ScopedInputTick=100L
+            LastForeground=777;LastCursor=888}
+        if ($scenario -in @('before','after','final')) { $guardState.LastForeground=500 }
+        $ctxInput = @{ Reads=0; Writes=0; Sends=0; Text='' }
+        $guardResult = Invoke-CodexDesktopUiSendCore -PromptText 'synthetic' -ExpectedThreadId $tidA -ExpectedTitle $label `
+            -MaxReadyChecks 1 -MaxSendReadyChecks 1 -PollDelayMs 0 -SnapshotProvider {
+                $ctxInput.Reads++
+                $advance = switch ($scenario) { 'after' {3} 'final' {4} default {2} }
+                $sample = [pscustomobject]@{InputTick=100L;ForegroundPid=$guardState.LastForeground;CursorPid=888}
+                if ($ctxInput.Reads -ge $advance) {
+                    $sample.InputTick=150L
+                    if ($scenario -eq 'unknown') { $sample.CursorPid=0 }
+                    if ($scenario -eq 'ownerChange') { $sample.ForegroundPid=999 }
+                }
+                $stamp = Update-CcInputGuard $guardState $sample
+                [pscustomobject]@{InputChanged=($stamp -ne 100L);ThreadId='';UiThreadState='NONE'
+                    DeepLinkVerified=$true;IndexAvailable=$true;TitleUniqueInIndex=$true;LaunchContinuous=($stamp -eq 100L)
+                    SelectionKey='sel';ThreadTitle=$label;ComposerId='ed';LockedByOtherApp=$false
+                    ComposerCount=1;ComposerEnabled=$true;ComposerReadOnly=$false;ComposerTextTrimmed=$ctxInput.Text
+                    SendThreadId='';SendUiThreadState='NONE';SendButtonCount=1;SendButtonEnabled=$true}
+            } -SetComposerText {param($t) $ctxInput.Writes++;$ctxInput.Text=$t} -InvokeSendButton {$ctxInput.Sends++}
+        Assert-Equal $ctxInput.Sends ([int]($scenario -eq 'outside')) "Guarded sends: $scenario"
+        Assert-Equal $ctxInput.Writes ([int]($scenario -in @('outside','after','final'))) "No unsafe clearing or writing: $scenario"
+        Assert-Equal $guardResult.InvokedOk ($scenario -eq 'outside') "Only stable unrelated input accepted: $scenario"
+        if ($scenario -ne 'outside') {
+            Assert-True (!$guardResult.PSObject.Properties['RetryBeforeWrite']) 'No retry after intervention'
+        }
+    }
     Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 18 $now.AddSeconds(15) -MaxAgeSec 120)) 'Changed tick blocked'
     Assert-True (Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 17 $now.AddSeconds(80) -MaxAgeSec 120) 'Verified launch within extended readiness budget'
     Assert-True (!(Test-CcLaunchContinuity $launch $tidA 8152 $launch.CreatedUtc 17 $now.AddSeconds(126) -MaxAgeSec 120)) 'Age limit retained'
