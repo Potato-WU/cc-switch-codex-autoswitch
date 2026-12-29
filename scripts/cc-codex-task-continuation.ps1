@@ -69,7 +69,7 @@ function ConvertTo-SafeUtcDateTime {
 function Read-RolloutFirstLineAndTailLines {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
-        [int]$TailBytes = 524288
+        [long]$TailBytes = 524288
     )
 
     $fs = [System.IO.FileStream]::new(
@@ -92,33 +92,16 @@ function Read-RolloutFirstLineAndTailLines {
         $firstLine = $srFirst.ReadLine()
         $srFirst.Dispose()
 
-        $startPos = [Math]::Max(0L,$fileLen-$TailBytes)
+        $startPos = [Math]::Max(0L, ($fileLen - $TailBytes))
         $partial = $false
         if ($startPos -gt 0) { $fs.Position=$startPos-1; $partial=$fs.ReadByte() -ne 10 }
-        $take = [int]($fileLen - $startPos)
         $lines = [Collections.Generic.List[string]]::new()
-        if ($take -gt 0) {
-            $buf = [byte[]]::new($take)
+        if ($startPos -lt $fileLen) {
             $fs.Position = $startPos
-            $readTotal = 0
-            while ($readTotal -lt $take) {
-                $got = $fs.Read($buf, $readTotal, ($take - $readTotal))
-                if ($got -le 0) { throw 'ROLLOUT_CHANGED_DURING_READ' }
-                $readTotal += $got
-            }
-            $sliceStart = 0
-            if ($partial) {
-                $nlIdx = [Array]::IndexOf($buf, [byte]10)
-                if ($nlIdx -lt 0 -or ($nlIdx + 1) -ge $take) {
-                    $sliceStart = $take
-                } else {
-                    $sliceStart = $nlIdx + 1
-                }
-            }
-            if ($sliceStart -lt $take) {
-                $txt = [Text.Encoding]::UTF8.GetString($buf, $sliceStart, ($take - $sliceStart))
-                foreach ($rawLine in $txt.Split([char]10)) {
-                    $line = $rawLine.TrimEnd([char]13)
+            $srTail = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, ($startPos -eq 0L), 65536, $true)
+            try {
+                if ($partial) { [void]$srTail.ReadLine() }
+                while ($null -ne ($line = $srTail.ReadLine())) {
                     if ($line.Length -eq 0) { continue }
                     if ($line.Contains('"event_msg"') -or $line.Contains('"turn_context"')) {
                         if ($line.Contains('"task_started"') -or $line.Contains('"task_complete"') -or
@@ -129,6 +112,8 @@ function Read-RolloutFirstLineAndTailLines {
                     }
                     if ($line -match '^\s*\{\s*"timestamp"\s*:\s*"([^"]{1,64})"') { $lines.Add('{"timestamp":"' + $Matches[1] + '"}') }
                 }
+            } finally {
+                $srTail.Dispose()
             }
         }
         if ($fs.Length -lt $fileLen) { throw 'ROLLOUT_CHANGED_DURING_READ' }
@@ -146,7 +131,7 @@ function Read-RolloutFirstLineAndTailLines {
 function Get-CodexRolloutLifecycleState {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
-        [int[]]$TailWindowsBytes = @(524288, 2097152, 8388608, 33554432, 67108864),
+        [long[]]$TailWindowsBytes = @(524288L, 2097152L, 8388608L, 33554432L, 67108864L, 268435456L, 1073741824L),
         [int]$MaxTransientRetries = 3,
         [int]$RetryDelayMs = 100
     )
@@ -160,6 +145,7 @@ function Get-CodexRolloutLifecycleState {
     $originator = ''
     $cwd = ''
     $sessionCwd = ''
+    $sessionMetaTsUtc = $null
     $fileLen = [long]$fi.Length
 
     $lastEventType = ''
@@ -209,6 +195,11 @@ function Get-CodexRolloutLifecycleState {
                     if ($pl.PSObject.Properties['id'])         { $threadId   = [string]$pl.id }
                     if ($pl.PSObject.Properties['originator']) { $originator = [string]$pl.originator }
                     if ($pl.PSObject.Properties['cwd']) { $sessionCwd = [string]$pl.cwd }
+                    if ($pl.PSObject.Properties['timestamp']) {
+                        $sessionMetaTsUtc = ConvertTo-SafeUtcDateTime -RawTimestamp $pl.timestamp
+                    } elseif ($meta.PSObject.Properties['timestamp']) {
+                        $sessionMetaTsUtc = ConvertTo-SafeUtcDateTime -RawTimestamp $meta.timestamp
+                    }
                 }
             } catch {}
         }
@@ -406,6 +397,7 @@ function Get-CodexRolloutLifecycleState {
     return [pscustomobject]@{
         LimitAccountHash      = $limitHash
         ThreadId              = $threadId
+        SessionMetaTimestampUtc = $sessionMetaTsUtc
         Originator            = $originator
         Cwd                   = $cwd
         CwdLeaf               = $cwdLeaf
@@ -426,6 +418,34 @@ function Get-CodexRolloutLifecycleState {
         SandboxType           = $sandboxType
         ApprovalPolicy        = $approvalPolicy
     }
+}
+
+function Test-CcSameThreadRolloutSuperseded {
+    param(
+        [Parameter(Mandatory = $true)]$Newer,
+        [Parameter(Mandatory = $true)]$Older
+    )
+    if ($null -eq $Newer -or $null -eq $Older) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string]$Newer.ThreadId) -or $Newer.ThreadId -ine [string]$Older.ThreadId) { return $false }
+    if ($Newer.Originator -cne $Older.Originator) { return $false }
+
+    $nName = [IO.Path]::GetFileName([string]$Newer.RolloutPath)
+    $oName = [IO.Path]::GetFileName([string]$Older.RolloutPath)
+    $segPat = '^rollout-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.jsonl$'
+    $anyPat = '^rollout-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?:_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?\.jsonl$'
+    if ($nName -inotmatch $segPat -or $Matches[1] -ine $Newer.ThreadId) { return $false }
+    if ($oName -inotmatch $anyPat -or $Matches[1] -ine $Older.ThreadId) { return $false }
+
+    if ($null -eq $Newer.SessionMetaTimestampUtc -or $null -eq $Older.SessionMetaTimestampUtc) { return $false }
+    if ([datetime]$Newer.SessionMetaTimestampUtc -le [datetime]$Older.SessionMetaTimestampUtc) { return $false }
+
+    $olderResumable = ($Older.State -ceq 'IN_PROGRESS' -or $Older.State -ceq 'FAILED_USAGE_LIMIT' -or
+        ($Older.State -ceq 'ABORTED_OR_ERROR' -and $Older.LastEventReason -cin @('usage_limit','usage_limit_exceeded','stream_disconnected','connection_lost')))
+    if ($olderResumable) { return $false }
+
+    if ($null -ne $Older.LastActivityTsUtc -and [datetime]$Older.LastActivityTsUtc -gt [datetime]$Newer.SessionMetaTimestampUtc) { return $false }
+    if ($null -ne $Newer.LastActivityTsUtc -and $null -ne $Older.LastActivityTsUtc -and [datetime]$Newer.LastActivityTsUtc -lt [datetime]$Older.LastActivityTsUtc) { return $false }
+    return $true
 }
 
 function Find-InterruptedCodexDesktopTasks {
@@ -451,12 +471,16 @@ function Find-InterruptedCodexDesktopTasks {
     $scanErrors = @()
     $candidates = @(Get-ChildItem -LiteralPath $SessionsRoot -Recurse -File -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue -ErrorVariable scanErrors |
         Where-Object { $_.LastWriteTimeUtc -ge $cutoffUtc } |
-        Sort-Object LastWriteTimeUtc -Descending)
+        Sort-Object -Property @(
+            @{ Expression = 'LastWriteTimeUtc'; Descending = $true },
+            @{ Expression = { $_.Name -match '_[a-f0-9-]{36}\.jsonl$' }; Descending = $true },
+            @{ Expression = 'Name'; Descending = $true }
+        ))
 
     $scanStatus = if ($scanErrors.Count) { 'SCAN_INCOMPLETE' } else { 'OK' }
     $unfinished = New-Object 'System.Collections.Generic.List[object]'
     $unproven = [Collections.Generic.List[object]]::new()
-    $seenThreads = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $seenThreads = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::OrdinalIgnoreCase)
 
     foreach ($cf in $candidates) {
         try {
@@ -468,8 +492,22 @@ function Find-InterruptedCodexDesktopTasks {
 
         if ([string]::IsNullOrWhiteSpace($st.ThreadId)) { continue }
         if (-not [string]::IsNullOrWhiteSpace($RequiredOriginator) -and $st.Originator -cne $RequiredOriginator) { continue }
-        # A timestamp does not disambiguate two rollout files for one thread.
-        if (-not $seenThreads.Add($st.ThreadId)) { $scanStatus='SCAN_INCOMPLETE'; continue }
+        # A timestamp alone does not disambiguate arbitrary duplicate files for one thread,
+        # but an explicit segmented continuation rollout (<tid>_<seg>.jsonl) unambiguously supersedes an earlier ended rollout.
+        if ($seenThreads.ContainsKey($st.ThreadId)) {
+            $prev = $seenThreads[$st.ThreadId]
+            if (Test-CcSameThreadRolloutSuperseded -Newer $prev -Older $st) {
+                continue
+            }
+            if (Test-CcSameThreadRolloutSuperseded -Newer $st -Older $prev) {
+                $seenThreads[$st.ThreadId] = $st
+            } else {
+                $scanStatus = 'SCAN_INCOMPLETE'
+                continue
+            }
+        } else {
+            $seenThreads[$st.ThreadId] = $st
+        }
 
         # Verify latest activity timestamp (not just task_started) is within lookback window
         $effectiveLatestUtc = $st.LastEventTimestampUtc

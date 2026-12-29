@@ -44,7 +44,9 @@ $suites = @(
     'cc-codex-auto-switch-and-restart.offline.tests.ps1',
     'cc-codex-task-continuation.offline.tests.ps1',
     'cc-codex-candidate-card-map.readonly.offline.tests.ps1',
-    'cc-codex-card-switch-windowfix.probe.offline.tests.ps1'
+    'cc-codex-card-switch-windowfix.probe.offline.tests.ps1',
+    'cc-codex-start-all-timers.offline.tests.ps1',
+    'cc-codex-health-check.offline.tests.ps1'
 )
 
 Write-Output ''

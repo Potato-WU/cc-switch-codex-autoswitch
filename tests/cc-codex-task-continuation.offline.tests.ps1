@@ -226,6 +226,21 @@ try {
     try { [void](Get-CodexRolloutLifecycleState $tail64 -MaxTransientRetries 0) } catch { $partialRefused = $_.Exception.Message -eq 'ROLLOUT_PARTIAL_LINE' }
     Assert-True $partialRefused 'Unfinished last line cannot authorize continuation'
     Remove-Item -LiteralPath $tail64 -Force
+
+    # Exercise >64 MiB open turn (start ~70 MiB behind EOF, e.g. heavy image/tool output rollouts)
+    $tailOver64 = Join-Path $tempRoot 'tail70.jsonl'
+    $stream70 = [IO.StreamWriter]::new($tailOver64,$false,[Text.UTF8Encoding]::new($false))
+    try {
+        $stream70.WriteLine('{"type":"session_meta","payload":{"id":"33333333-3333-4333-8333-333333333333","originator":"Codex Desktop"}}')
+        $stream70.WriteLine((New-EvLine -Ts '2026-12-27T16:05:00.000Z' -PayloadType 'task_started' -TurnId 'turn-over64'))
+        $stream70.WriteLine('{"type":"turn_context","payload":{"turn_id":"turn-over64","cwd":"D:\\proj","approval_policy":"never","sandbox_policy":{"type":"danger-full-access"}}}')
+        for ($i=0;$i -lt 1120;$i++) { $stream70.WriteLine($pad) }
+    } finally { $stream70.Dispose() }
+    $stOver64 = Get-CodexRolloutLifecycleState $tailOver64
+    Assert-True ($stOver64.FileLength -gt 70MB) 'Large fixture exceeds 70 MiB'
+    Assert-Equal $stOver64.State 'IN_PROGRESS' 'Recovers IN_PROGRESS beyond legacy 64 MiB cap'
+    Assert-Equal $stOver64.UnfinishedTurnId 'turn-over64' 'Recovers open turn id beyond 64 MiB'
+    Remove-Item -LiteralPath $tailOver64 -Force
     $foundDefault = Find-InterruptedCodexDesktopTasks -SessionsRoot $sessRoot -LookbackMinutes 60 -ReferenceNowUtc $nowUtc
     Assert-Equal $foundDefault.UnfinishedTasks.Count 1 '1-find-default: finds ONLY the 1 recent Codex Desktop IN_PROGRESS thread'
     Assert-Equal $foundDefault.UnfinishedTasks[0].ThreadId '11111111-1111-1111-1111-111111111111' '1-find-default: exact ThreadId'
@@ -1436,6 +1451,41 @@ try {
     }
     $dupScan=Find-InterruptedCodexDesktopTasks -SessionsRoot $dupRoot -ReferenceNowUtc $nowUtc
     Assert-Equal $dupScan.Status 'SCAN_INCOMPLETE' 'Two live rollout files for one thread do not resolve by timestamp'
+
+    # Rollout segmentation: <thread>_<seg>.jsonl cleanly supersedes earlier terminated rollout for same thread
+    $segRoot = Join-Path $tempRoot 'seg-rollouts'
+    [void][IO.Directory]::CreateDirectory($segRoot)
+    $segTid = '11111111-2222-4333-8444-555555555555'
+    $segUid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    $oldSegPath = Join-Path $segRoot ("rollout-2026-12-29T11-41-46-$segTid.jsonl")
+    $newSegPath = Join-Path $segRoot ("rollout-2026-12-29T13-01-17-$segTid" + '_' + "$segUid.jsonl")
+    $oldMeta = @{type='session_meta';payload=@{id=$segTid;originator='Codex Desktop';cwd=$cliDir;timestamp='2026-12-29T03:41:46.886Z'}} | ConvertTo-Json -Compress
+    $newMeta = @{type='session_meta';payload=@{id=$segTid;originator='Codex Desktop';cwd=$cliDir;timestamp='2026-12-29T05:01:17.990Z'}} | ConvertTo-Json -Compress
+    $oldStart = New-EvLine -Ts '2026-12-29T05:00:45.000Z' -PayloadType task_started -TurnId 'old-turn'
+    $oldAbort = @{timestamp='2026-12-29T05:00:47.000Z';type='event_msg';payload=@{type='turn_aborted';turn_id='old-turn';reason='interrupted'}} | ConvertTo-Json -Compress
+    $newStart = New-EvLine -Ts '2026-12-29T05:27:00.000Z' -PayloadType task_started -TurnId 'new-turn'
+    $newCtx   = @{type='turn_context';payload=@{turn_id='new-turn';cwd=$cliDir;approval_policy='never';sandbox_policy=@{type='danger-full-access'}}} | ConvertTo-Json -Depth 4 -Compress
+    $segNow   = [datetime]::Parse('2026-12-29T05:30:00.000Z').ToUniversalTime()
+    [IO.File]::WriteAllLines($oldSegPath, @($oldMeta, $oldStart, $oldAbort), [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllLines($newSegPath, @($newMeta, $newStart, $newCtx), [Text.UTF8Encoding]::new($false))
+    [IO.File]::SetLastWriteTimeUtc($oldSegPath, [datetime]::Parse('2026-12-29T05:00:47.000Z').ToUniversalTime())
+    [IO.File]::SetLastWriteTimeUtc($newSegPath, [datetime]::Parse('2026-12-29T05:27:05.000Z').ToUniversalTime())
+    $segScan = Find-InterruptedCodexDesktopTasks -SessionsRoot $segRoot -ReferenceNowUtc $segNow -IncludeAbortedTasks
+    Assert-Equal $segScan.Status 'OK' 'Segmented rollout cleanly supersedes earlier terminated rollout for same thread'
+    Assert-Equal @($segScan.UnfinishedTasks).Count 1 'Returns exact 1 active segmented rollout task'
+    Assert-Equal $segScan.UnfinishedTasks[0].RolloutPath $newSegPath 'Selects newer segmented rollout file'
+
+    $badSegPath = Join-Path $segRoot ("rollout-2026-12-29T12-59-00-$segTid" + '_99999999-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl')
+    [IO.File]::WriteAllLines($badSegPath, @($newMeta, $newStart, $newCtx), [Text.UTF8Encoding]::new($false))
+    [IO.File]::SetLastWriteTimeUtc($badSegPath, [datetime]::Parse('2026-12-29T05:26:00.000Z').ToUniversalTime())
+    $badSegScan = Find-InterruptedCodexDesktopTasks -SessionsRoot $segRoot -ReferenceNowUtc $segNow -IncludeAbortedTasks
+    Assert-Equal $badSegScan.Status 'SCAN_INCOMPLETE' 'Two active segmented rollouts still fail closed with SCAN_INCOMPLETE'
+    Remove-Item -LiteralPath $badSegPath -Force
+    $overlapOld = @{timestamp='2026-12-29T05:02:00.000Z';type='event_msg';payload=@{type='turn_aborted';turn_id='old-turn';reason='interrupted'}} | ConvertTo-Json -Compress
+    [IO.File]::WriteAllLines($oldSegPath, @($oldMeta, $oldStart, $overlapOld), [Text.UTF8Encoding]::new($false))
+    [IO.File]::SetLastWriteTimeUtc($oldSegPath, [datetime]::Parse('2026-12-29T05:02:00.000Z').ToUniversalTime())
+    $overlapScan = Find-InterruptedCodexDesktopTasks -SessionsRoot $segRoot -ReferenceNowUtc $segNow -IncludeAbortedTasks
+    Assert-Equal $overlapScan.Status 'SCAN_INCOMPLETE' 'Overlapping activity across segments still fails closed'
     $ctxTest=Get-CodexRolloutLifecycleState $dupPath
     Assert-True (Test-CcExecContext $ctxTest) 'Matching same-turn context available'
     $otherStart=New-EvLine -Ts '2026-12-27T16:06:00.000Z' -PayloadType task_started -TurnId 'two'

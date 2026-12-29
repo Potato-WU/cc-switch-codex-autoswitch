@@ -63,16 +63,20 @@ cc-switch-codex-autoswitch/
 │   ├── cc-codex-scheduled-runner.ps1          # 方案 A：定时兜底入口，共享配置与白名单日志摘要
 │   ├── cc-codex-control-center.ps1            # WinForms 统一可视化控制中心 GUI
 │   ├── cc-codex-auto-switch-and-restart.ps1   # 主控编排：额度核验 → 候选/映射 → 切卡 → 定向重启 → 续接
-│   ├── cc-codex-task-continuation.ps1         # 阶段 3：64 MiB 尾扫、防重回执与三种续接模式
+│   ├── cc-codex-task-continuation.ps1         # 阶段 3：最高 1 GiB 流式尾扫、分段滚存兼容、防重回执与三种续接模式
+│   ├── cc-codex-start-all-timers.ps1          # 一键轮流开启全部可用绑定卡 5 小时计时窗口（支持交互确认与回执校验）
+│   ├── cc-codex-health-check.ps1              # 系统健康巡检与安全自愈脚本（只读检测 / -AutoRescue）
 │   ├── cc-codex-candidate-card-map.readonly.ps1  # 双快照完整账号唯一绑定卡映射（只读）
 │   ├── cc-candidate-refresh-windowfix.readonly.ps1 # 授权中心 ChatGPT 分组候选刷新与排序（只读）
 │   └── cc-codex-card-switch-windowfix.probe.ps1    # 身份绑定单次 Invoke 切卡探针
 └── tests/
     ├── cc-codex-scheme-c.offline.tests.ps1              # 211 项断言（事件源键契约、FSW 128 队列退避与 15s 心跳、并发轮转、失败升级、「停止托管 CLI」身份核验与多任务向后兼容）
     ├── cc-codex-auto-switch-and-restart.offline.tests.ps1 # 579 项断言（额度门闸、多任务独立事件/账号/120s限额资格与上限、只读 CLI 退出门闸、第二来源路径恢复与细分页面错误码）
-    ├── cc-codex-task-continuation.offline.tests.ps1     # 828 项断言（真机侧栏双行精确镜像与滚动边界、无 UUID 客户端标题+选区双位移多任务导航、跨任务输入守卫、64 MiB 尾扫与分类计数）
+    ├── cc-codex-task-continuation.offline.tests.ps1     # 836 项断言（真机侧栏双行精确镜像与滚动边界、无 UUID 客户端标题+选区双位移多任务导航、跨任务输入守卫、>64 MiB/分段滚存尾扫与分类计数）
     ├── cc-codex-candidate-card-map.readonly.offline.tests.ps1 # 152 项断言（含窗口身份复核、0-100 阈值筛选与空池单次重试）
-    └── cc-codex-card-switch-windowfix.probe.offline.tests.ps1 # 73 项断言（含 HWND/PID 恢复校验与 Codex 卡页守卫）
+    ├── cc-codex-card-switch-windowfix.probe.offline.tests.ps1 # 73 项断言（含 HWND/PID 恢复校验与 Codex 卡页守卫）
+    ├── cc-codex-start-all-timers.offline.tests.ps1      # 33 项断言（目标筛选策略、'111' 专聊兜底定位、交互放行守卫、300m 重置回执与日志脱敏）
+    └── cc-codex-health-check.offline.tests.ps1          # 32 项断言（监听器/计划任务/锁存/桌面端/滚存限额卡死巡检与零泄密校验）
 ```
 
 ---
@@ -105,7 +109,7 @@ cd cc-switch-codex-autoswitch
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-tests.ps1
 ```
 
-预期输出：16 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，5 套离线测试全部通过（**1,843 项断言**）。
+预期输出：20 个 `.ps1` 文件均通过纯 7-bit ASCII 与 AST 语法检查，7 套离线测试全部通过（**1,916 项断言**）。
 
 ### 3. 初始化配置并创建桌面快捷方式
 
@@ -114,9 +118,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -CreateDeskt
 ```
 
 该脚本会：
-- 校验 `scripts\` 下 9 个核心脚本完整性
+- 校验 `scripts\` 下 11 个核心脚本完整性
 - 在 `scripts\cc-auto-switch-config.json` 生成默认配置（若已存在则保留原值并做严格校验）
-- 在桌面创建 **「CC Switch 自动切号控制中心」** 快捷方式（隐藏控制台窗口启动）
+- 在桌面创建两个快捷方式：
+  - **「CC Switch 自动切号控制中心」**（隐藏控制台窗口启动 GUI）
+  - **「CC Switch 一键开启全账号5小时计时」**（交互式预览目标账号并确认后轮流启动 5 小时计时）
 
 > 如需跳过桌面快捷方式，去掉 `-CreateDesktopShortcut` 即可；如需重置配置为默认值，加上 `-ForceConfigReset`。
 
@@ -183,7 +189,28 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-sched
 
 # 3. 人工核实账户/桌面状态后，清除安全锁存（通常直接在控制中心点「解除锁存」）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-auto-switch-and-restart.ps1 -ClearLatch
+
+# 4. 预览未开始 5 小时计时的可用账号（Dry-Run）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-start-all-timers.ps1 -DryRun
+
+# 5. 一键轮流开启全部未计时可用账号的 5 小时窗口（交互式确认，快捷方式同款入口）
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\scripts\cc-codex-start-all-timers.ps1 -Apply -InteractiveConfirm
+
+# 6. 系统全链路健康巡检（只读；如需自动修复退出监听器/计划任务等常规异常可加 -AutoRescue）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\cc-codex-health-check.ps1 -Detailed
 ```
+
+---
+
+## 配套运维脚本说明
+
+### 一键开启全账号 5 小时计时（`scripts\cc-codex-start-all-timers.ps1`）
+- **用途**：当手头有多张未触发 5 小时窗口的 `OpenAI Official` 绑定卡时，自动跳过已计时、额度已用完（`0%`）或第三方代理卡，逐一切卡并定向打开专属测试对话（支持在 Codex Desktop 未打开时按 `'111'` 专聊精准兜底定位，或通过 `-ThreadId <UUID>` 指定），经 UIA 核对无草稿冲突后发送 `111`，并等待后端 `rate_limits.primary (window_minutes=300)` 的 `resets_at` 时间戳落盘作为开启成功回执。
+- **常用参数**：`-DryRun`（仅预览选择结果）、`-Apply -InteractiveConfirm`（桌面快捷方式默认模式；若存在 `IN_PROGRESS` 任务会明确列出详情并发起 `[Y/N]` 二次确认）、`-AllowActiveTasks`（命令行明确放行）、`-TargetScope AllAvailable`（包含已有倒计时的可用卡）、`-RestoreOriginalCard`（全部完成后切回起始卡）。
+
+### 系统健康巡检与安全自愈（`scripts\cc-codex-health-check.ps1`）
+- **只读巡检**：核查实时监听器进程与心跳、Windows 计划任务状态、最近日志成败（区分历史失败已被后续成功恢复的情况）、安全锁存、托管 CLI 锁残留、Codex Desktop 主/子进程健康度、CC Switch 窗口响应与近期限额卡死元数据（绝不读取 `auth.json`、邮箱或聊天正文）。
+- **安全挽救 (`-AutoRescue`)**：在不清锁存、不盲杀桌面进程的前提下，通过 Explorer COM 拉起退出的监听器或桌面端、清理已确认死亡的 CLI 锁并恢复被禁用的托管定时任务。
 
 ---
 

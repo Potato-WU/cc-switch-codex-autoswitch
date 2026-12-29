@@ -48,8 +48,8 @@
   - 若 Electron 壳进程未在 5 秒内自行退出，仅对关闭前已预固定句柄且逐项通过身份校验的成员执行终止：要求 `InstallLocation\app\`（或辅运行时子进程 `OpenAI.CodexPrimaryRuntime*`）、`SessionId`、精确 CIM 创建时间戳（微秒/毫秒截断比对，无 `±2s` 容差）、非保护 PID 且非当前脚本 PID；`System32\conhost.exe` 子进程仅校验身份并被动等待其随宿主自动回收，绝不主动 `Kill`。
   - 退出确认后，通过官方 AppX 入口 `chatgpt-desktop.exe --single-argument codex://threads/<ThreadId>` 单实例拉起，并验证新根 PID、可见 `Chrome_WidgetWin_1` 与子进程 `app-server` 就绪。
 
-### Layer 4：64 MiB 尾扫与原生无锁续接（`cc-codex-task-continuation.ps1`）
-- **状态识别**：从 rollout 文件尾部动态扩展读取（最高 `64 MiB`），识别 `IN_PROGRESS` 与 `FAILED_USAGE_LIMIT`（`task_complete` 且 `payload.error.codex_error_info` 为 `usage_limit_exceeded` / `usage_limit_reached`）。默认排除用户主动取消，多未完成任务同时存在时 fail-closed。
+### Layer 4：流式超大尾扫、分段兼容与原生无锁续接（`cc-codex-task-continuation.ps1`）
+- **状态识别与分段/超大文件支持**：通过 `StreamReader` 流式读取 rollout 文件尾部并逐级扩展（最高 `1 GiB`，避免整块大数组内存分配），识别 `IN_PROGRESS`、`FAILED_USAGE_LIMIT`（`task_complete` 且 `payload.error.codex_error_info` 为 `usage_limit_exceeded` / `usage_limit_reached`）与可配置恢复的中断状态；新增 `Test-CcSameThreadRolloutSuperseded`，仅当严格的分段命名文件 `rollout-...-<ThreadId>_<SegmentId>.jsonl` 与已非恢复态结束的旧段形成零时间重叠交接时允许平滑过渡，其余重复文件继续保持 Fail-Closed（`SCAN_INCOMPLETE`）。默认排除用户主动取消，多未完成任务同时存在时严格受控。
 - **防重复回执**：在 `.cc-turn-receipts\` 按 `ThreadId + TurnId` 记录已发送/已验证回执，防止重复触发造成多次续接。
 - **桌面端原生续接（`DesktopUiResume`）**：
   1. 向 `Chrome_RenderWidgetHostHWND` 发送 `WM_GETOBJECT`（`0x003D` / `OBJID_CLIENT=-4`）唤醒 DOM UIA 节点树。
@@ -59,7 +59,7 @@
 
 - **备用 CLI 模式（`ExecResume`）**：默认自动路径使用只读可退出的 `codex.exe -a never -s read-only exec resume --skip-git-repo-check <ThreadId> -`（提示词仅走 stdin，不持有交互窗口），由 `Wait-CcReadOnlyCli` 与 `Test-CcCliRelease` 严格验证 CLI 正常退出并无其他写入进程后才恢复重启桌面端；手动独立入口保留 `-InteractiveCli`（附加 `--no-daemon`，降低共享守护进程残留锁概率），避免自动与手动模式混用。控制中心提供「停止托管 CLI」按钮（`Get-CcManagedCliTarget` / `Stop-CcBlockingCodexCliProcesses`）：仅读取本套脚本签发的 `cc-codex-cli.owner` 记录并校验 `AppX codex.exe` 路径、命令行结构、`ProcessId`、`SessionId`、精确创建时间（微秒级无模糊窗口）与 SHA-256 签名，确认后在全局管道互斥锁下固定句柄再复核一次才调用 `Kill()` 并等待退出，绝不误杀 `ChatGPT.exe`、`Code.exe` 或守护进程。
 
-## 3. 离线测试覆盖矩阵（共 1,843 项断言）
+## 3. 离线测试覆盖矩阵（共 1,916 项断言）
 
 所有测试仅使用临时目录、内存对象与纯虚构 `.invalid` 数据，可通过 `.\run-tests.ps1` 一键复现：
 
@@ -67,9 +67,11 @@
 | --- | ---: | --- |
 | `cc-codex-scheme-c.offline.tests.ps1` | 211 | 配置严格校验与原子写、3 线程并发日志轮转与邮箱脱敏、UTF-8 跨块/截断/重写偏移校验、`TriggerEventKey` 监听器→主控契约、双信号与周额度忽略、去重/冷却/锁存/互斥、预检失败短退避与 `USAGE_LIMIT_EXCEEDED` 升级、临时目录真实 `FileSystemWatcher`、128 队列延迟重试与 15 秒心跳、控制中心健康状态（`RUNNING`/`BUSY`/`SUSPENDED`/`EXITED`/`STALE`/`LEGACY`）、「停止托管 CLI」`cc-codex-cli.owner` 签名与句柄锁定防误杀、多任务配置严格校验与向后兼容 |
 | `cc-codex-auto-switch-and-restart.offline.tests.ps1` | 579 | 额度门闸、`-ForceCheck`、联动候选下限、Dry-Run 默认保护、切卡前二次进程树复查与 Snapshot 3 无导航复核、页面细分错误码、切卡失败锁存与不重启、第二来源路径核验与 5 次整树重采样、`Test-CcPredatesParent` PID 复用防误判、精确 CIM 时间戳与 `CodexPrimaryRuntime`/`conhost.exe` 身份隔离、事件源唯一绑定、多任务附加成员资格（同账号/120s/单轮起止/外部独立运行任务阻断）与计数对账、0 任务安全切号重启、动态模块加载隔离、`MultiTaskPolicy`、只读自动 CLI 退出门闸、同线程 CLI 冲突检测 |
-| `cc-codex-task-continuation.offline.tests.ps1` | 828 | 64 MiB 尾扫与有界字节读、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、最多一次提交与防重回执、双层 UIA/深链 UUID 校验、无 UUID 客户端标题与 `SelectionKey` 双位移窗内导航核验、独立每轮回执、自动/外部/跳过/未验证分类计数、跨任务 `BatchGuard` 共享拒发、可见选中行旁精确索引镜像放行与 `-ForReveal` 严格限制、`session_index.jsonl` 同名与截断标题碰撞拦截、ProseMirror `\r\n` 与相同草稿拒绝、`Update-CcInputGuard` / `Resolve-CcLiveInputStamp` 粘滞拒发矩阵、只读可退出自动 CLI（`Wait-CcReadOnlyCli` / `Test-CcCliRelease`）与独立 `-InteractiveCli --no-daemon` 分离、零隐私泄漏 |
+| `cc-codex-task-continuation.offline.tests.ps1` | 836 | 流式超大（`>70 MiB` 跨 64 MiB）尾扫、分段滚存文件 `<ThreadId>_<SegmentId>.jsonl` 单向接替与时间戳重叠拒绝、`FAILED_USAGE_LIMIT` 识别、主动取消排除、多任务歧义 fail-closed、最多一次提交与防重回执、双层 UIA/深链 UUID 校验、无 UUID 客户端标题与 `SelectionKey` 双位移窗内导航核验、独立每轮回执、自动/外部/跳过/未验证分类计数、跨任务 `BatchGuard` 共享拒发、可见选中行旁精确索引镜像放行与 `-ForReveal` 严格限制、`session_index.jsonl` 同名与截断标题碰撞拦截、ProseMirror `\r\n` 与相同草稿拒绝、`Update-CcInputGuard` / `Resolve-CcLiveInputStamp` 粘滞拒发矩阵、只读可退出自动 CLI（`Wait-CcReadOnlyCli` / `Test-CcCliRelease`）与独立 `-InteractiveCli --no-daemon` 分离、零隐私泄漏 |
 | `cc-codex-candidate-card-map.readonly.offline.tests.ps1` | 152 | 唯一匹配、全/半角原字面保留、拒绝短后缀猜测、重复与脱敏绑定拒绝、跨快照漂移检测、`0–100` 有效读数阈值联动筛选、空池单次重试、托盘恢复 HWND/PID 身份守卫与 WebView2 稳定采样、零邮箱泄漏 |
 | `cc-codex-card-switch-windowfix.probe.offline.tests.ps1` | 73 | Tauri 窗口唯一筛选（0/多窗/IPC 辅助窗/最小化/隐藏/错误页签）、恢复窗口持续 HWND/PID 校验与 Codex 卡页状态守卫 |
+| `cc-codex-start-all-timers.offline.tests.ps1` | 33 | `OnlyUnstarted` 与 `AllAvailable` 目标筛选、排除禁用/0%/代理/重复哈希卡、`'111'` 专聊兜底定位与命令行/标题歧义消除、交互式活跃任务放行策略、300 分钟 `resets_at` 回执解析与摘要邮箱脱敏 |
+| `cc-codex-health-check.offline.tests.ps1` | 32 | 监听器断连/重复/超时、计划任务禁用/过期/后续恢复消警、安全锁存、孤立 CLI 锁、桌面端崩溃僵尸子进程、限额卡死元数据提取与零正文泄密 |
 
 ## 4. 已知限制与升级注意事项
 
